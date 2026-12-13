@@ -1,0 +1,62 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1796989822864,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1796989822864,
+      "tag": "0002_restaurant_record_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796990349059,
+      "tag": "0003_drive_request_board",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796990960975,
+      "tag": "0004_reset_all_data_for_fresh_start",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796991404347,
+      "tag": "0005_clear_profile_for_name_re_entry",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796992017745,
+      "tag": "0006_reset_all_data_again_for_full_setup_redo",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796992871870,
+      "tag": "0007_reset_all_data_again_for_redo",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796997574784,
+      "tag": "0008_add_host_profile",
+      "breakpoints": true
+    }
+  ]
+}

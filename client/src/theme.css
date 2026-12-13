@@ -1,0 +1,77 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --font-display: "Hiragino Mincho ProN", "Hiragino Mincho Pro", "YuMincho", "Yu Mincho", "Noto Serif JP", serif;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #faf5ec;
+  --surface: #fffdf8;
+  --surface-alt: #f3ecdc;
+  --text: #221d18;
+  --dim: #7d7263;
+  --border: #e3d9c6;
+  --accent: #bc3b1e;
+  --on-accent: #fff8f0;
+  --accent-want: #2e4a6b;
+  --accent-friend: #5b7a3e;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1712;
+    --surface: #262019;
+    --surface-alt: #2f2820;
+    --text: #f0e8da;
+    --dim: #a89a85;
+    --border: #453a2d;
+    --accent: #e0684a;
+    --on-accent: #fff8f0;
+    --accent-want: #7d9cc4;
+    --accent-friend: #93b06e;
+  }
+}
+
+/* Startup loading screen: spinner ring + progress bar fill. */
+.loading-spinner {
+  animation: loading-spin 0.9s linear infinite;
+}
+@keyframes loading-spin {
+  to { transform: rotate(360deg); }
+}
+.loading-bar-fill {
+  transition: width 0.6s ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .loading-spinner { animation-duration: 2.4s; }
+  .loading-bar-fill { transition: none; }
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}

@@ -1,0 +1,32 @@
+# dependencies
+node_modules/
+
+# build output
+client/dist/
+client/dist-cvm/
+server/dist/
+.space-build/
+.space-build-cvm/
+
+# space runtime data (personal data — never commit)
+app.db
+app.db-shm
+app.db-wal
+
+# harness / audit artifacts
+.harness/
+audits/
+.xmds-icon
+
+# typescript build info
+*.tsbuildinfo
+
+# misc
+.DS_Store
+*.log
+
+# shared connection key (bootstrap only — never commit)
+connection.json
+
+# typescript build info
+.tsbuildinfo.*

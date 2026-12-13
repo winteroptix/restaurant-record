@@ -1,0 +1,1009 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { SafeAreaTopScrim, setFailureNoticeText } from "@hatch/space-sdk/client";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import { api } from "./api";
+import { AiRequestList, GroupedShopCard, SectionTitle, Sheet, ShopForm, ShopGroupDetail, type AiRequestInput, type ShopPersist, type ShopSaveData } from "./components";
+import { groupShops, type ShopGroup } from "./shopGroups";
+import { FollowPanel, MapPanel, NearbyPanel, PicksPanel, SettingsPanel, type ImportItem, type PickBoard, type PickItem } from "./panels";
+import {
+decodeFollowCode, fsAddDoc, fsDeleteDoc, fsGetDoc, fsList, fsSetDoc, loadFollows, loadIdentity,
+newId, saveFollows, saveIdentity, type Follow, type Identity, type Plain,
+} from "./firebase";
+import { APP_VERSION } from "./appInfo";
+import type { AiShopRequest, FShop, PickRequest, PlaceCandidate } from "./shopTypes";
+import { IconChevronDown, IconChevronUp, IconCompass, IconList, IconMap, IconPlus, IconSearch, IconSettings, IconSparkle, IconUsers } from "./icons";
+
+setFailureNoticeText((_error, message) => {
+  if (/[\u3040-\u30ff\u4e00-\u9faf]/.test(message)) return message;
+  return "処理に失敗しました。時間をおいてもう一度お試しください。";
+});
+
+const FIELDS = actionFields<typeof Actions>();
+
+type Tab = "list" | "map" | "nearby" | "picks" | "follow" | "settings";
+type OwnerFilter = "all" | "self" | string;
+type StatusFilter = "all" | "visited" | "want";
+type SortMode = "new" | "level" | "name";
+
+const TABS: { key: Tab; label: string; Icon: typeof IconList }[] = [
+  { key: "list", label: "一覧", Icon: IconList },
+  { key: "map", label: "地図", Icon: IconMap },
+  { key: "nearby", label: "近くの店", Icon: IconCompass },
+  { key: "picks", label: "お出かけ", Icon: IconSparkle },
+  { key: "follow", label: "フォロー", Icon: IconUsers },
+  { key: "settings", label: "設定", Icon: IconSettings },
+];
+
+const shopKey = (s: FShop) => `${s.ownerId}:${s.id}`;
+
+function str(v: Plain | undefined): string | null {
+  return typeof v === "string" && v !== "" ? v : null;
+}
+function num(v: Plain | undefined): number | null {
+  return typeof v === "number" ? v : null;
+}
+// String array field, or null when the field is absent / not an
+// array (used to tell "no sharedWith field" apart from "empty").
+function strArray(v: Plain | undefined): string[] | null {
+  if (!Array.isArray(v)) return null;
+  return v.filter((x): x is string => typeof x === "string");
+}
+
+function shopFromDoc(id: string, ownerId: string, ownerName: string | null, data: Record<string, Plain>): FShop {
+  return {
+    id,
+    ownerId,
+    ownerName,
+    name: str(data.name) ?? "",
+    memo: str(data.memo) ?? "",
+    status: data.status === "want" ? "want" : "visited",
+    aiLevel: num(data.aiLevel),
+    aiReason: str(data.aiReason),
+    userLevel: num(data.userLevel),
+    address: str(data.address),
+    lat: num(data.lat),
+    lng: num(data.lng),
+    category: str(data.category),
+    openingHours: str(data.openingHours),
+    osmRef: str(data.osmRef),
+    photoUrl: str(data.photoUrl),
+    createdAt: str(data.createdAt) ?? new Date(0).toISOString(),
+    phone: str(data.phone),
+    website: str(data.website),
+    nearestStation: str(data.nearestStation),
+    priceRange: str(data.priceRange),
+    regularHoliday: str(data.regularHoliday),
+    description: str(data.description),
+    googleRating: num(data.googleRating),
+    googleRatingCount: num(data.googleRatingCount),
+    tabelogScore: num(data.tabelogScore),
+    tabelogUrl: str(data.tabelogUrl),
+    googlePlaceId: str(data.googlePlaceId),
+  };
+}
+
+function shopToData(s: Omit<FShop, "id" | "ownerId" | "ownerName">): Record<string, Plain> {
+  return {
+    name: s.name, memo: s.memo, status: s.status,
+    aiLevel: s.aiLevel, aiReason: s.aiReason, userLevel: s.userLevel,
+    address: s.address, lat: s.lat, lng: s.lng,
+    category: s.category, openingHours: s.openingHours, osmRef: s.osmRef,
+    photoUrl: s.photoUrl, createdAt: s.createdAt,
+    phone: s.phone, website: s.website,
+    nearestStation: s.nearestStation, priceRange: s.priceRange,
+    regularHoliday: s.regularHoliday, description: s.description,
+    googleRating: s.googleRating, googleRatingCount: s.googleRatingCount,
+    tabelogScore: s.tabelogScore, tabelogUrl: s.tabelogUrl,
+    googlePlaceId: s.googlePlaceId,
+  };
+}
+
+// One-time migration for devices that still hold a pre-slug random ID:
+// copy that ID's Firestore shops (and profile doc) under the new
+// space-derived owner ID so nothing the user recorded is orphaned.
+// Copies, never deletes — the old documents stay untouched.
+async function migrateIdentityData(oldId: string, newId: string): Promise<void> {
+  if (oldId === newId) return;
+  try {
+    const docs = await fsList(`users/${oldId}/shops`);
+    if (docs.length > 0) {
+      const existing = await fsList(`users/${newId}/shops`);
+      const have = new Set(existing.map((d) => d.id));
+      for (const d of docs) {
+        if (!have.has(d.id)) await fsSetDoc(`users/${newId}/shops/${d.id}`, d.data);
+      }
+    }
+  } catch { /* best effort: the adopted identity still works without it */ }
+  try {
+    const prof = await fsGetDoc(`profiles/${oldId}`);
+    if (prof && !(await fsGetDoc(`profiles/${newId}`))) {
+      await fsSetDoc(`profiles/${newId}`, prof);
+    }
+  } catch { /* best effort */ }
+}
+
+function haversineM(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371000;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return Math.round(2 * R * Math.asin(Math.sqrt(a)));
+}
+
+function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string) => void }) {
+  const [name, setName] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    const trimmed = name.trim();
+    if (!trimmed) { setError("表示名を入力してください。"); return; }
+    setBusy(true);
+    setError("");
+    let identity: Identity;
+    try {
+      // The owner ID is issued by the space itself (its slug + a suffix
+      // generated once server-side), so the same ID — and the same data —
+      // comes back on any device that opens this space.
+      const { host } = await api.registerHost({ displayName: trimmed });
+      identity = { userId: host.userId, displayName: host.displayName };
+    } catch {
+      setError("IDの発行に失敗しました。通信環境を確認して、もう一度お試しください。");
+      setBusy(false);
+      return;
+    }
+    let warning = "";
+    try {
+      await fsSetDoc(`profiles/${identity.userId}`, { displayName: identity.displayName, createdAt: new Date().toISOString() });
+    } catch {
+      warning = "プロフィールの保存に失敗しました。この端末には保存したのでそのまま使えます（設定タブで保存し直すと再試行します）。";
+    }
+    saveIdentity(identity);
+    onDone(identity, warning);
+  };
+
+  return (
+    <div className="mx-auto w-full max-w-md px-4 pb-16 pt-10">
+      <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h1 className="font-display text-xl font-semibold">はじめに表示名を登録しましょう</h1>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+          表示名を登録すると、このスペース専用のあなたのIDが発行され、すぐに使い始められます。IDはスペース側に保存されるので、スマホでもPCでも、このスペースを開けば同じ自分のデータが出ます。店のデータはそのまま保存されるので、待ち時間や承認はありません。この名前は、友達に渡すフォローコードに使われます（あとから「設定」タブで変えられます）。
+        </p>
+        <div className="mt-4">
+          <label htmlFor="onboarding-name" className="mb-1 block text-sm font-medium">表示名</label>
+          <input
+            {...FIELDS.registerHost.displayName}
+            id="onboarding-name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="例: かず"
+            autoFocus
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5"
+          />
+        </div>
+        {error && <p role="alert" className="mt-2 text-sm text-[var(--accent)]">{error}</p>}
+        <button type="button" disabled={busy} onClick={() => void submit()} className="mt-4 w-full rounded-lg bg-[var(--accent)] px-4 py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50">
+          {busy ? "登録中…" : "登録して始める"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// Startup loading stages, in the order loadAll actually fetches them.
+// There is no measurable byte-level progress, so the bar advances by
+// stage plus a slow elapsed-time creep, capped below 100% until the
+// load actually finishes and this screen unmounts.
+const LOAD_STAGES = [
+  "準備をしています",
+  "あなたの店を読み込んでいます",
+  "フォロー中の店を読み込んでいます",
+  "登録依頼を確認しています",
+  "お出かけ候補を読み込んでいます",
+] as const;
+
+function LoadingScreen({ stage }: { stage: number }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const start = Date.now();
+    const timer = setInterval(() => setElapsed((Date.now() - start) / 1000), 200);
+    return () => clearInterval(timer);
+  }, []);
+  const stageIndex = Math.min(Math.max(stage, 0), LOAD_STAGES.length - 1);
+  const stageLabel = LOAD_STAGES[stageIndex] ?? LOAD_STAGES[0];
+  const pct = Math.min(95, Math.round(((stageIndex / LOAD_STAGES.length) + Math.min(0.16, elapsed * 0.008)) * 100));
+  const seconds = Math.floor(elapsed);
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-[var(--bg)] px-6" role="status" aria-label="読み込み中">
+      <div className="flex w-full max-w-xs flex-col items-center text-center">
+        <div aria-hidden="true" className="loading-spinner h-12 w-12 rounded-full border-4 border-[var(--border)] border-t-[var(--accent)]" />
+        <p className="mt-6 font-display text-2xl font-semibold">読み込み中</p>
+        <p className="mt-2 text-sm text-[var(--dim)]">{stageLabel}…</p>
+        <div className="mt-6 h-2.5 w-full overflow-hidden rounded-full bg-[var(--surface-alt)]" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} aria-label="読み込みの進み具合">
+          <div className="loading-bar-fill h-full rounded-full bg-[var(--accent)]" style={{ width: `${pct}%` }} />
+        </div>
+        <p className="mt-3 text-sm text-[var(--dim)]">
+          {pct}% ・ {seconds}秒経過
+        </p>
+        {seconds >= 15 && (
+          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">通信環境によっては少し時間がかかります。そのままお待ちください。</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function App() {
+  const [identity, setIdentity] = useState<Identity | null>(() => loadIdentity());
+  const [booting, setBooting] = useState(true);
+  const [follows, setFollows] = useState<Follow[]>(() => loadFollows());
+  const [myShops, setMyShops] = useState<FShop[]>([]);
+  const [aiRequests, setAiRequests] = useState<AiShopRequest[]>([]);
+  const [pickRequests, setPickRequests] = useState<PickRequest[]>([]);
+  const [friendShops, setFriendShops] = useState<FShop[]>([]);
+  const [picks, setPicks] = useState<PickBoard[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [loadStage, setLoadStage] = useState(0);
+  const [loadError, setLoadError] = useState("");
+  const [notice, setNotice] = useState("");
+  const followsRef = useRef(follows);
+  followsRef.current = follows;
+
+  const [tab, setTab] = useState<Tab>("list");
+  const [adding, setAdding] = useState(false);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  // The list is primarily the user's own record, so it opens filtered
+  // to their own shops; 「全員」/friend options stay one tap away.
+  const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>("self");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [sortMode, setSortMode] = useState<SortMode>("new");
+  const [keyword, setKeyword] = useState("");
+  const [aiQuery, setAiQuery] = useState("");
+  const [aiResult, setAiResult] = useState<{ comments: Map<string, string>; note: string } | null>(null);
+  const [requestsOpen, setRequestsOpen] = useState(false);
+
+  const allShops = useMemo(() => [...myShops, ...friendShops], [myShops, friendShops]);
+
+  const loadAll = useCallback(async (me: Identity, fl: Follow[]) => {
+    const errors: string[] = [];
+    setLoadStage(1);
+    try {
+      const docs = await fsList(`users/${me.userId}/shops`);
+      const shops = docs.map((d) => shopFromDoc(d.id, me.userId, null, d.data));
+      shops.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      setMyShops(shops);
+    } catch (e) {
+      errors.push(e instanceof Error ? e.message : "自分の店を読み込めませんでした。");
+    }
+    setLoadStage(2);
+    const friendAll: FShop[] = [];
+    for (const f of fl) {
+      try {
+        const docs = await fsList(`users/${f.userId}/shops`);
+        // Friends share only their visited shops: a friend's
+        // want-to-go records are their private memo and are excluded
+        // here at load time, so they never reach the list, detail,
+        // same-shop grouping, map, or nearby views.
+        for (const d of docs) {
+          if (d.data.status === "want") continue;
+          friendAll.push(shopFromDoc(d.id, f.userId, f.name, d.data));
+        }
+      } catch { /* a friend's collection may be unreadable; skip it */ }
+    }
+    friendAll.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    setFriendShops(friendAll);
+
+    // My shop registration requests — the only way shops are added.
+    // The collection is shared, so filter to my own here. When a
+    // request flips to done, the shop itself arrives via
+    // users/{me}/shops above.
+    setLoadStage(3);
+    try {
+      const docs = await fsList("ai_requests");
+      const mineDocs = docs.filter((d) => str(d.data.userId) === me.userId);
+      // Pickup requests share the ai_requests collection with
+      // kind="pick" (a separate collection is not allowed by the
+      // Firestore rules); they are tracked separately from shop
+      // registration requests.
+      const myPickReqs = mineDocs
+        .filter((d) => str(d.data.kind) === "pick")
+        .map((d): PickRequest => ({
+          id: d.id,
+          userId: me.userId,
+          displayName: str(d.data.displayName) ?? "",
+          area: str(d.data.area) ?? "",
+          genre: str(d.data.genre) ?? "all",
+          condition: str(d.data.condition) ?? "",
+          durationHours: num(d.data.durationHours) ?? 24,
+          state: str(d.data.state) ?? "pending",
+          resultNote: str(d.data.resultNote),
+          pickId: str(d.data.pickId),
+          createdAt: str(d.data.createdAt) ?? new Date(0).toISOString(),
+          sharedWith: strArray(d.data.sharedWith) ?? [],
+        }));
+      myPickReqs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      setPickRequests(myPickReqs);
+      const mine = mineDocs
+        .filter((d) => str(d.data.kind) !== "pick")
+        .map((d): AiShopRequest => ({
+          id: d.id,
+          userId: me.userId,
+          displayName: str(d.data.displayName) ?? "",
+          name: str(d.data.name) ?? "",
+          areaHint: str(d.data.areaHint) ?? "",
+          status: d.data.status === "want" ? "want" : "visited",
+          memo: str(d.data.memo) ?? "",
+          photoUrl: str(d.data.photoUrl),
+          lat: num(d.data.lat),
+          lng: num(d.data.lng),
+          state: str(d.data.state) ?? "pending",
+          resultNote: str(d.data.resultNote),
+          createdAt: str(d.data.createdAt) ?? new Date(0).toISOString(),
+        }));
+      mine.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      setAiRequests(mine);
+    } catch { /* ai_requests not readable yet (rules): the form reports write errors itself */ }
+
+    // Finished pickup boards: picks/{pickId} written by the chat-side
+    // AI processor, with the candidate shops embedded as a shops
+    // array. Visible to the owner and the friends named in the
+    // board's sharedWith (legacy boards without that field: all of
+    // the owner's followers) until expiry;
+    // my own expired boards are deleted on sight (best-effort).
+    setLoadStage(4);
+    const allowed = new Set([me.userId, ...fl.map((f) => f.userId)]);
+    const nameOf = (uid: string) => (uid === me.userId ? me.displayName : fl.find((f) => f.userId === uid)?.name ?? "");
+    const boards: PickBoard[] = [];
+    try {
+      const docs = await fsList("picks");
+      for (const d of docs) {
+        const ownerId = str(d.data.ownerId) ?? "";
+        const expiresAt = str(d.data.expiresAt) ?? "";
+        if (!expiresAt || new Date(expiresAt).getTime() <= Date.now()) {
+          if (ownerId === me.userId) {
+            try { await fsDeleteDoc(`picks/${d.id}`); } catch { /* cleanup is best-effort */ }
+          }
+          continue;
+        }
+        if (!allowed.has(ownerId)) continue;
+        // Sharing selection: a friend's board is visible only when
+        // its sharedWith includes me. Boards without the field
+        // (written before sharing selection existed) stay visible to
+        // all of the owner's followers, as before. My own boards are
+        // always visible to me.
+        const sharedWith = strArray(d.data.sharedWith);
+        if (ownerId !== me.userId && sharedWith !== null && !sharedWith.includes(me.userId)) continue;
+        const rawShops = Array.isArray(d.data.shops) ? d.data.shops : [];
+        const items: PickItem[] = rawShops
+          .filter((s): s is { [k: string]: Plain } => typeof s === "object" && s !== null && !Array.isArray(s))
+          .map((s, i) => ({
+            id: `${d.id}-${i}`,
+            name: str(s.name) ?? "",
+            address: str(s.address),
+            lat: num(s.lat) ?? 0,
+            lng: num(s.lng) ?? 0,
+            googlePlaceId: str(s.googlePlaceId),
+            googleRating: num(s.googleRating),
+            googleRatingCount: num(s.googleRatingCount),
+            tabelogScore: num(s.tabelogScore),
+            tabelogUrl: str(s.tabelogUrl),
+            nearestStation: str(s.nearestStation),
+            priceRange: str(s.priceRange),
+            phone: str(s.phone),
+            website: str(s.website),
+            photoUrl: str(s.photoUrl),
+            note: str(s.note),
+            openingHours: str(s.openingHours),
+          }));
+        boards.push({
+          id: d.id, ownerId, ownerName: str(d.data.ownerName) ?? nameOf(ownerId),
+          area: str(d.data.area) ?? "", genre: str(d.data.genre) ?? "all",
+          condition: str(d.data.condition) ?? "",
+          createdAt: str(d.data.createdAt) ?? "", expiresAt, items,
+          sharedWith,
+        });
+      }
+    } catch { /* picks collection not readable yet (rules) */ }
+    boards.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    setPicks(boards);
+    setLoaded(true);
+    setLoadError(errors[0] ?? "");
+  }, []);
+
+  // Boot: the owner identity lives in the space itself (host_profile on
+  // the space's server DB), not only on this device. If the space already
+  // has an owner, restore it — that is what makes the same person's data
+  // appear on phone and PC alike. If the space has no owner yet but this
+  // device holds a pre-slug random ID, issue the space-derived ID and
+  // migrate the old ID's Firestore data onto it.
+  const bootRef = useRef(false);
+  useEffect(() => {
+    if (bootRef.current) return;
+    bootRef.current = true;
+    void (async () => {
+      const local = loadIdentity();
+      try {
+        const { host } = await api.getHost({});
+        if (host) {
+          if (local && local.userId !== host.userId) await migrateIdentityData(local.userId, host.userId);
+          const restored: Identity = { userId: host.userId, displayName: host.displayName };
+          saveIdentity(restored);
+          setIdentity(restored);
+        } else if (local) {
+          try {
+            const { host: created } = await api.registerHost({ displayName: local.displayName });
+            await migrateIdentityData(local.userId, created.userId);
+            const next: Identity = { userId: created.userId, displayName: created.displayName };
+            saveIdentity(next);
+            setIdentity(next);
+          } catch { /* keep the local identity; retried on the next launch */ }
+        }
+      } catch { /* space server unreachable: fall back to the local identity */ }
+      setBooting(false);
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!identity) return;
+    void loadAll(identity, followsRef.current);
+    const timer = setInterval(() => { void loadAll(identity, followsRef.current); }, 20000);
+    return () => clearInterval(timer);
+  }, [identity, loadAll]);
+
+  const refresh = useCallback(() => { if (identity) void loadAll(identity, followsRef.current); }, [identity, loadAll]);
+
+  const writeShop = useCallback(async (shop: FShop) => {
+    if (!identity) return;
+    await fsSetDoc(`users/${identity.userId}/shops/${shop.id}`, shopToData(shop));
+  }, [identity]);
+
+  const judgeShopById = useCallback(async (shopId: string, name: string, memo: string) => {
+    if (!identity) return;
+    try {
+      const result = await api.judgeByText({ name, memo });
+      setMyShops((prev) => {
+        const current = prev.find((s) => s.id === shopId);
+        if (current) void writeShop({ ...current, aiLevel: result.level, aiReason: result.reason }).then(refresh);
+        return prev;
+      });
+    } catch { /* judging is best-effort after create */ }
+  }, [identity, writeShop, refresh]);
+
+  const persist: ShopPersist = useMemo(() => ({
+    saveShop: async (data: ShopSaveData, shop: FShop) => {
+      await writeShop({ ...shop, name: data.name, memo: data.memo, status: data.status, photoUrl: data.photoUrl, userLevel: data.userLevel });
+      refresh();
+    },
+    saveAi: async (shop: FShop, level: number, reason: string) => {
+      await writeShop({ ...shop, aiLevel: level, aiReason: reason });
+      refresh();
+    },
+    applyPlace: async (shop: FShop, candidate: PlaceCandidate) => {
+      await writeShop({ ...shop, address: candidate.address, lat: candidate.lat, lng: candidate.lng, category: candidate.category, osmRef: candidate.osmRef });
+      refresh();
+    },
+    clearPlace: async (shop: FShop) => {
+      await writeShop({ ...shop, address: null, lat: null, lng: null, category: null, osmRef: null });
+      refresh();
+    },
+    remove: async (shop: FShop) => {
+      if (!identity) return;
+      await fsDeleteDoc(`users/${identity.userId}/shops/${shop.id}`);
+      setSelectedKey(null);
+      refresh();
+    },
+  }), [identity, writeShop, refresh]);
+
+  const addShop = useCallback(async (data: ShopSaveData) => {
+    if (!identity) throw new Error("表示名の登録が必要です。");
+    const id = newId();
+    const shop: FShop = {
+      id, ownerId: identity.userId, ownerName: null,
+      name: data.name, memo: data.memo, status: data.status,
+      aiLevel: null, aiReason: null, userLevel: null,
+      address: data.place?.address ?? null, lat: data.place?.lat ?? null, lng: data.place?.lng ?? null,
+      category: data.place?.category ?? null, openingHours: data.place?.openingHours ?? null, osmRef: data.place?.osmRef ?? null,
+      photoUrl: data.photoUrl, createdAt: new Date().toISOString(),
+      phone: null, website: null, nearestStation: null, priceRange: null, regularHoliday: null, description: null, googleRating: null, googleRatingCount: null, tabelogScore: null, tabelogUrl: null, googlePlaceId: null,
+    };
+    await writeShop(shop);
+    refresh();
+    if (data.memo.trim()) void judgeShopById(id, data.name, data.memo);
+  }, [identity, writeShop, refresh, judgeShopById]);
+
+  const addWantShop = useCallback(async (input: {
+    name: string; lat: number | null; lng: number | null; address: string | null;
+    category: string | null; openingHours: string | null; osmRef: string | null;
+  }) => {
+    if (!identity) throw new Error("表示名の登録が必要です。");
+    const shop: FShop = {
+      id: newId(), ownerId: identity.userId, ownerName: null,
+      name: input.name, memo: "", status: "want",
+      aiLevel: null, aiReason: null, userLevel: null, address: input.address, lat: input.lat, lng: input.lng,
+      category: input.category, openingHours: input.openingHours, osmRef: input.osmRef,
+      photoUrl: null, createdAt: new Date().toISOString(),
+      phone: null, website: null, nearestStation: null, priceRange: null, regularHoliday: null, description: null, googleRating: null, googleRatingCount: null, tabelogScore: null, tabelogUrl: null, googlePlaceId: null,
+    };
+    await writeShop(shop);
+    refresh();
+  }, [identity, writeShop, refresh]);
+
+  const submitAiRequest = useCallback(async (input: AiRequestInput) => {
+    if (!identity) throw new Error("表示名の登録が必要です。");
+    await fsAddDoc("ai_requests", {
+      userId: identity.userId,
+      displayName: identity.displayName,
+      name: input.name,
+      areaHint: input.areaHint,
+      status: input.status,
+      memo: input.memo,
+      photoUrl: input.photoUrl,
+      lat: input.lat,
+      lng: input.lng,
+      state: "pending",
+      createdAt: new Date().toISOString(),
+    });
+    refresh();
+  }, [identity, refresh]);
+
+  // Deleting a request-history entry removes only the ai_requests
+  // document; it never touches the shop the request produced (and a
+  // shop deleted earlier does not remove its history on its own —
+  // the user clears leftover history here).
+  const deleteAiRequest = useCallback(async (request: AiShopRequest) => {
+    await fsDeleteDoc(`ai_requests/${request.id}`);
+    setAiRequests((prev) => prev.filter((r) => r.id !== request.id));
+    refresh();
+  }, [refresh]);
+
+  const myShopNames = useMemo(() => myShops.map((s) => s.name), [myShops]);
+
+  // Keys of shops I already have, for the pickup board's
+  // "行きたいに保存済み" state: Google place ids plus name keys.
+  const savedPickKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const s of myShops) {
+      if (s.googlePlaceId) keys.add(s.googlePlaceId);
+      keys.add(`name:${s.name}`);
+    }
+    return keys;
+  }, [myShops]);
+
+  // Pickup creation is a request, exactly like shop registration:
+  // the space only writes a kind="pick" document into ai_requests
+  // (that collection is the one the Firestore rules allow) and the
+  // user's Muse does the actual place search from the chat side,
+  // writes the finished board into picks/, and flips the state.
+  const submitPickRequest = useCallback(async (input: { area: string; genre: string; condition: string; durationHours: number; sharedWith: string[] }) => {
+    if (!identity) throw new Error("表示名の登録が必要です。");
+    await fsAddDoc("ai_requests", {
+      userId: identity.userId,
+      displayName: identity.displayName,
+      kind: "pick",
+      area: input.area,
+      genre: input.genre,
+      condition: input.condition,
+      durationHours: input.durationHours,
+      state: "pending",
+      createdAt: new Date().toISOString(),
+      resultNote: null,
+      pickId: null,
+      // Who the finished board is shared with (followed friends'
+      // userIds; empty = owner only). The chat-side processor copies
+      // this onto the picks/{pickId} board it writes.
+      sharedWith: input.sharedWith,
+    });
+    refresh();
+  }, [identity, refresh]);
+
+  // Change who one of my finished boards is shared with. fsSetDoc
+  // patches only the given fields, so the rest of the board document
+  // (shops, expiry, …) is left untouched.
+  const updatePickSharedWith = useCallback(async (pick: PickBoard, sharedWith: string[]) => {
+    await fsSetDoc(`picks/${pick.id}`, { sharedWith });
+    refresh();
+  }, [refresh]);
+
+  const deletePickRequest = useCallback(async (request: PickRequest) => {
+    await fsDeleteDoc(`ai_requests/${request.id}`);
+    setPickRequests((prev) => prev.filter((r) => r.id !== request.id));
+    refresh();
+  }, [refresh]);
+
+  const deletePick = useCallback(async (pick: PickBoard) => {
+    await fsDeleteDoc(`picks/${pick.id}`);
+    refresh();
+  }, [refresh]);
+
+  // Save a pickup candidate into my own shop list as a want-to-go
+  // shop, carrying over everything the AI processor attached to it
+  // (ratings, place id, photo, contact facts).
+  const savePickItemAsWant = useCallback(async (item: PickItem) => {
+    if (!identity) throw new Error("表示名の登録が必要です。");
+    const shop: FShop = {
+      id: newId(), ownerId: identity.userId, ownerName: null,
+      name: item.name, memo: "", status: "want",
+      aiLevel: null, aiReason: null, userLevel: null,
+      address: item.address, lat: item.lat, lng: item.lng,
+      category: null, openingHours: item.openingHours, osmRef: null,
+      photoUrl: item.photoUrl, createdAt: new Date().toISOString(),
+      phone: item.phone, website: item.website,
+      nearestStation: item.nearestStation, priceRange: item.priceRange,
+      regularHoliday: null, description: item.note,
+      googleRating: item.googleRating, googleRatingCount: item.googleRatingCount,
+      tabelogScore: item.tabelogScore, tabelogUrl: item.tabelogUrl,
+      googlePlaceId: item.googlePlaceId,
+    };
+    await writeShop(shop);
+    refresh();
+  }, [identity, writeShop, refresh]);
+
+  const registerFollow = useCallback(async (code: string): Promise<string> => {
+    const payload = decodeFollowCode(code);
+    if (identity && payload.userId === identity.userId) throw new Error("自分のコードはフォロー登録できません。");
+    if (followsRef.current.some((f) => f.userId === payload.userId)) throw new Error(`「${payload.name}」さんはすでにフォロー済みです。`);
+    const next = [...followsRef.current, { name: payload.name, userId: payload.userId, code }];
+    setFollows(next);
+    saveFollows(next);
+    if (identity) void loadAll(identity, next);
+    return payload.name;
+  }, [identity, loadAll]);
+
+  const removeFollow = useCallback((userId: string) => {
+    const next = followsRef.current.filter((f) => f.userId !== userId);
+    setFollows(next);
+    saveFollows(next);
+    refresh();
+  }, [refresh]);
+
+  const rename = useCallback(async (name: string) => {
+    if (!identity) return;
+    await fsSetDoc(`profiles/${identity.userId}`, { displayName: name, createdAt: new Date().toISOString() });
+    // Keep the space-side owner record in sync so other devices restore
+    // the new name too (claimHost updates the name when the ID matches).
+    try { await api.claimHost({ userId: identity.userId, displayName: name }); } catch { /* best effort */ }
+    const next = { ...identity, displayName: name };
+    saveIdentity(next);
+    setIdentity(next);
+  }, [identity]);
+
+  const importShops = useCallback(async (items: ImportItem[]): Promise<{ added: number; skipped: number }> => {
+    if (!identity) throw new Error("表示名の登録が必要です。");
+    let added = 0;
+    let skipped = 0;
+    const seen = [...myShops];
+    for (const item of items) {
+      const dup = seen.some((r) => {
+        if (r.name !== item.name) return false;
+        if (item.lat !== null && item.lng !== null && r.lat !== null && r.lng !== null) return haversineM(item.lat, item.lng, r.lat, r.lng) < 100;
+        return item.lat === null && r.lat === null;
+      });
+      if (dup) { skipped++; continue; }
+      const shop: FShop = {
+        id: newId(), ownerId: identity.userId, ownerName: null,
+        name: item.name, memo: item.memo, status: item.status,
+        aiLevel: null, aiReason: null, userLevel: null, address: item.address, lat: item.lat, lng: item.lng,
+        category: null, openingHours: null, osmRef: null, photoUrl: null,
+        createdAt: new Date().toISOString(),
+        phone: null, website: null, nearestStation: null, priceRange: null, regularHoliday: null, description: null, googleRating: null, googleRatingCount: null, tabelogScore: null, tabelogUrl: null, googlePlaceId: null,
+      };
+      await writeShop(shop);
+      seen.push(shop);
+      added++;
+    }
+    refresh();
+    return { added, skipped };
+  }, [identity, myShops, writeShop, refresh]);
+
+  const aiSearch = useMutation({
+    mutationFn: (query: string) => api.aiSearchOver({
+      query,
+      shops: allShops.map((s) => ({
+        id: shopKey(s), name: s.name, memo: s.memo, status: s.status,
+        ownerName: s.ownerName, aiLevel: s.userLevel ?? s.aiLevel, category: s.category, address: s.address,
+      })),
+    }),
+    onSuccess: (result) => {
+      setAiResult({ comments: new Map(result.results.map((r) => [r.shopId, r.comment])), note: result.note });
+    },
+    onError: (e) => setAiResult({ comments: new Map(), note: e instanceof Error ? e.message : "検索できませんでした。" }),
+  });
+
+  const friendNames = useMemo(() => [...new Set(friendShops.map((s) => s.ownerName).filter((n): n is string => n !== null))], [friendShops]);
+
+  const visibleShops = useMemo(() => {
+    let list = allShops;
+    if (aiResult) {
+      list = list.filter((s) => aiResult.comments.has(shopKey(s)));
+      const order = [...aiResult.comments.keys()];
+      return [...list].sort((a, b) => order.indexOf(shopKey(a)) - order.indexOf(shopKey(b)));
+    }
+    if (ownerFilter === "self") list = list.filter((s) => s.ownerName === null);
+    else if (ownerFilter !== "all") list = list.filter((s) => s.ownerName === ownerFilter);
+    if (statusFilter !== "all") list = list.filter((s) => s.status === statusFilter);
+    const kw = keyword.trim().toLowerCase();
+    if (kw) list = list.filter((s) => s.name.toLowerCase().includes(kw) || s.memo.toLowerCase().includes(kw));
+    const sorted = [...list];
+    if (sortMode === "level") sorted.sort((a, b) => ((b.userLevel ?? b.aiLevel) ?? -1) - ((a.userLevel ?? a.aiLevel) ?? -1));
+    else if (sortMode === "name") sorted.sort((a, b) => a.name.localeCompare(b.name, "ja"));
+    return sorted;
+  }, [allShops, aiResult, ownerFilter, statusFilter, keyword, sortMode]);
+
+  // Display-only grouping: the same real-world shop registered by
+  // several people becomes one card / one pin. Grouping runs after
+  // the owner/status/keyword filters, so a filtered view groups only
+  // the records that pass the filter; the underlying Firestore
+  // documents are never merged or rewritten.
+  const visibleGroups = useMemo(() => {
+    const groups = groupShops(visibleShops);
+    if (aiResult) {
+      const order = [...aiResult.comments.keys()];
+      const rank = (g: ShopGroup) => Math.min(...g.shops.map((s) => {
+        const i = order.indexOf(shopKey(s));
+        return i === -1 ? Number.MAX_SAFE_INTEGER : i;
+      }));
+      return [...groups].sort((a, b) => rank(a) - rank(b));
+    }
+    if (sortMode === "level") {
+      return [...groups].sort((a, b) =>
+        Math.max(...b.shops.map((s) => (s.userLevel ?? s.aiLevel) ?? -1)) - Math.max(...a.shops.map((s) => (s.userLevel ?? s.aiLevel) ?? -1)));
+    }
+    if (sortMode === "name") {
+      return [...groups].sort((a, b) => a.representative.name.localeCompare(b.representative.name, "ja"));
+    }
+    return groups;
+  }, [visibleShops, aiResult, sortMode]);
+
+  const allGroups = useMemo(() => groupShops(allShops), [allShops]);
+
+  // selectedKey holds a group key. The list tab resolves it against
+  // the filtered groups, the map tab against every group.
+  const selectedListGroup = selectedKey === null ? null
+    : visibleGroups.find((g) => g.key === selectedKey) ?? allGroups.find((g) => g.key === selectedKey) ?? null;
+  const selectedMapGroup = selectedKey === null ? null
+    : allGroups.find((g) => g.key === selectedKey) ?? null;
+
+  if (booting) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+        <SafeAreaTopScrim backgroundColor="var(--bg)" />
+        <LoadingScreen stage={0} />
+      </div>
+    );
+  }
+
+  if (!identity) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+        <SafeAreaTopScrim backgroundColor="var(--bg)" />
+        <Onboarding onDone={(id, warning) => { setIdentity(id); if (warning) setNotice(warning); }} />
+      </div>
+    );
+  }
+
+  const openGroup = (group: ShopGroup) => {
+    setSelectedKey(group.key);
+    if (tab !== "list" && tab !== "map") setTab("list");
+  };
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      <main className="mx-auto w-full max-w-2xl px-4 pb-40 pt-5">
+        {!loaded && <LoadingScreen stage={loadStage} />}
+        {notice && <p role="status" className="mb-3 rounded-lg bg-[var(--surface-alt)] p-3 text-sm leading-relaxed">{notice}</p>}
+        {loadError && (
+          <div className="mb-3 rounded-lg border border-[var(--accent)] bg-[var(--surface)] p-3">
+            <p className="text-sm text-[var(--accent)]">{loadError}</p>
+            <button type="button" onClick={refresh} className="mt-2 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm font-medium">もう一度読み込む</button>
+          </div>
+        )}
+
+        {loaded && tab === "list" && (
+          <div className="space-y-3">
+            {aiRequests.length > 0 && (() => {
+              const pendingCount = aiRequests.filter((r) => r.state !== "done" && r.state !== "not_found" && r.state !== "ambiguous" && r.state !== "error").length;
+              const ambiguousCount = aiRequests.filter((r) => r.state === "ambiguous").length;
+              const doneCount = aiRequests.filter((r) => r.state === "done").length;
+              const needsAttention = pendingCount > 0 || ambiguousCount > 0;
+              const summaryParts: string[] = [];
+              if (pendingCount > 0) summaryParts.push(`処理待ち${pendingCount}件`);
+              if (ambiguousCount > 0) summaryParts.push(`確認が必要${ambiguousCount}件`);
+              if (doneCount > 0) summaryParts.push(`完了${doneCount}件`);
+              const otherCount = aiRequests.length - pendingCount - ambiguousCount - doneCount;
+              if (otherCount > 0) summaryParts.push(`その他${otherCount}件`);
+              if (summaryParts.length === 0) summaryParts.push(`${aiRequests.length}件`);
+              return (
+                <div className={`rounded-[var(--radius)] border bg-[var(--surface)] ${needsAttention ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
+                  <button
+                    type="button"
+                    aria-expanded={requestsOpen}
+                    aria-label={requestsOpen ? "店の登録依頼を閉じる" : "店の登録依頼を開く"}
+                    onClick={() => setRequestsOpen((v) => !v)}
+                    className="flex w-full items-center gap-2 px-3 py-2.5 text-left"
+                  >
+                    <IconSparkle size={16} className={needsAttention ? "shrink-0 text-[var(--accent)]" : "shrink-0 text-[var(--dim)]"} />
+                    <span className="shrink-0 text-sm font-medium">店の登録依頼</span>
+                    <span className={`min-w-0 flex-1 truncate text-sm ${needsAttention ? "font-semibold text-[var(--text)]" : "text-[var(--dim)]"}`}>
+                      {summaryParts.join(" ・ ")}
+                    </span>
+                    {needsAttention && <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent)]" aria-hidden="true" />}
+                    {requestsOpen ? <IconChevronUp size={17} className="shrink-0 text-[var(--dim)]" /> : <IconChevronDown size={17} className="shrink-0 text-[var(--dim)]" />}
+                  </button>
+                  {requestsOpen && (
+                    <div className="border-t border-[var(--border)] px-3 pb-3 pt-2">
+                      <AiRequestList requests={aiRequests.slice(0, 5)} onDelete={deleteAiRequest} existingShopNames={myShopNames} />
+                      {aiRequests.length > 5 && <p className="mt-1.5 text-xs text-[var(--dim)]">直近5件を表示しています（全{aiRequests.length}件）。</p>}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+            <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
+              <label htmlFor="ai-search" className="flex items-center gap-1.5 text-sm font-medium">
+                <IconSparkle size={16} className="text-[var(--accent)]" />
+                AIに聞く（登録した店の中から）
+              </label>
+              <div className="mt-2 flex gap-2">
+                <input
+                  {...FIELDS.aiSearchOver.query}
+                  id="ai-search"
+                  value={aiQuery}
+                  onChange={(e) => setAiQuery(e.target.value)}
+                  placeholder="例: 静かに話せる和食、辛いラーメン、友達に勧めたい店"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
+                />
+                <button type="button" disabled={aiSearch.isPending || !aiQuery.trim()} onClick={() => aiSearch.mutate(aiQuery.trim())} className="shrink-0 rounded-lg bg-[var(--accent)] px-3 py-2 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50">
+                  {aiSearch.isPending ? "検索中…" : "探す"}
+                </button>
+              </div>
+              {aiResult && (
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <p role="status" className="text-sm text-[var(--dim)]">{aiResult.note}</p>
+                  <button type="button" onClick={() => setAiResult(null)} className="shrink-0 text-sm text-[var(--accent)] underline">AI検索を解除</button>
+                </div>
+              )}
+            </div>
+
+            {!aiResult && (
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5 text-sm">
+                  <IconSearch size={15} className="text-[var(--dim)]" />
+                  <input value={keyword} onChange={(e) => setKeyword(e.target.value)} aria-label="店名・感想で絞り込み" placeholder="店名・感想で絞り込み" className="w-40 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-sm" />
+                </label>
+                <select aria-label="登録者で絞り込み" value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value)} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm">
+                  <option value="all">全員</option>
+                  <option value="self">自分</option>
+                  {friendNames.map((n) => <option key={n} value={n}>{n}さん</option>)}
+                </select>
+                <select aria-label="状態で絞り込み" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as StatusFilter)} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm">
+                  <option value="all">すべて</option>
+                  <option value="visited">行った</option>
+                  <option value="want">行きたい</option>
+                </select>
+                <select aria-label="並び替え" value={sortMode} onChange={(e) => setSortMode(e.target.value as SortMode)} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm">
+                  <option value="new">新しい順</option>
+                  <option value="level">おすすめ度順</option>
+                  <option value="name">名前順</option>
+                </select>
+              </div>
+            )}
+
+            {selectedListGroup && <ShopGroupDetail group={selectedListGroup} persist={persist} onClose={() => setSelectedKey(null)} />}
+
+            {allShops.length === 0 ? (
+              <div className="rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface)] p-6 text-center">
+                <p className="font-display text-lg font-semibold">まだ店が登録されていません</p>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">行った店は店名と感想ひとことで記録できます。既存のリストからは「設定」タブで取り込めます。</p>
+              </div>
+            ) : visibleGroups.length === 0 ? (
+              <p className="py-6 text-center text-sm text-[var(--dim)]">条件に合う店がありません。</p>
+            ) : (
+              <ul className="space-y-2">
+                {visibleGroups.map((group) => (
+                  <li key={group.key}>
+                    <GroupedShopCard group={group} selected={selectedKey === group.key} onSelect={() => openGroup(group)} />
+                    {aiResult && group.shops.map((s) => {
+                      const comment = aiResult.comments.get(shopKey(s));
+                      if (!comment) return null;
+                      return (
+                        <p key={shopKey(s)} className="mt-1 px-1 text-sm leading-relaxed text-[var(--dim)]">
+                          {group.shops.length > 1 && <span className="font-medium">{s.ownerName === null ? "自分" : `${s.ownerName}さん`}: </span>}
+                          {comment}
+                        </p>
+                      );
+                    })}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {loaded && tab === "map" && (
+          <div className="space-y-3">
+            <SectionTitle>地図</SectionTitle>
+            <MapPanel
+              groups={allGroups}
+              selectedKey={selectedKey}
+              onSelect={(key) => setSelectedKey(key)}
+              detail={selectedMapGroup ? (
+                <ShopGroupDetail key={selectedMapGroup.key} group={selectedMapGroup} persist={persist} onClose={() => setSelectedKey(null)} />
+              ) : null}
+            />
+          </div>
+        )}
+
+        {loaded && tab === "nearby" && (
+          <div className="space-y-3">
+            <SectionTitle>近くの店</SectionTitle>
+            <NearbyPanel onAddWant={async (place) => {
+              await addWantShop({ name: place.name, lat: place.lat, lng: place.lng, address: place.address, category: place.cuisine ?? place.category, openingHours: place.openingHours, osmRef: place.osmRef });
+            }} />
+          </div>
+        )}
+
+        {loaded && tab === "picks" && (
+          <div className="space-y-3">
+            <SectionTitle>お出かけピックアップ</SectionTitle>
+            <PicksPanel
+              picks={picks}
+              pickRequests={pickRequests}
+              myUserId={identity.userId}
+              follows={follows}
+              savedKeys={savedPickKeys}
+              submitPickRequest={submitPickRequest}
+              deletePickRequest={deletePickRequest}
+              deletePick={deletePick}
+              updatePickSharedWith={updatePickSharedWith}
+              saveItemAsWant={savePickItemAsWant}
+            />
+          </div>
+        )}
+
+        {loaded && tab === "follow" && (
+          <div className="space-y-3">
+            <SectionTitle>フォロー</SectionTitle>
+            <FollowPanel identity={identity} follows={follows} onRegister={registerFollow} onRemove={removeFollow} />
+          </div>
+        )}
+
+        {loaded && tab === "settings" && (
+          <div className="space-y-3">
+            <SectionTitle>設定</SectionTitle>
+            <SettingsPanel key={identity.displayName} identity={identity} onRename={rename} onImport={importShops} />
+            <p className="pt-1 text-center text-xs text-[var(--dim)]">バージョン {APP_VERSION}</p>
+          </div>
+        )}
+      </main>
+
+      {tab === "list" && loaded && (
+        <button type="button" onClick={() => setAdding(true)} className="fixed bottom-safe-offset-28 right-4 z-30 flex items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-3.5 font-semibold text-[var(--on-accent)] shadow-lg sm:right-6">
+          <IconPlus size={19} />
+          店を登録
+        </button>
+      )}
+
+      <nav aria-label="画面切り替え" className="fixed inset-x-0 bottom-0 z-30 border-t border-[var(--border)] bg-[var(--surface)] pb-safe">
+        <div className="mx-auto flex max-w-2xl">
+          {TABS.map(({ key, label, Icon }) => (
+            <button key={key} type="button" aria-current={tab === key ? "page" : undefined} onClick={() => setTab(key)} className={`flex flex-1 flex-col items-center gap-0.5 py-2 text-xs font-medium ${tab === key ? "text-[var(--accent)]" : "text-[var(--dim)]"}`}>
+              <Icon size={21} />
+              {label}
+            </button>
+          ))}
+        </div>
+      </nav>
+
+      {adding && (
+        <Sheet title="店を登録" onClose={() => setAdding(false)}>
+          <ShopForm onSave={addShop} onDone={() => setAdding(false)} aiRequest={{ requests: aiRequests, onSubmit: submitAiRequest, onDelete: deleteAiRequest, existingShopNames: myShopNames }} />
+        </Sheet>
+      )}
+
+    </div>
+  );
+}
