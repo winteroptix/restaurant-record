@@ -652,17 +652,13 @@ async function geocodeArea(area: string): Promise<{ lat: number; lng: number } |
   return null;
 }
 
-// ---------- record API proxy (fallback when the client's direct fetch
-// ---------- cannot reach the API from the embedded webview) ----------
+// ---------- record API proxy ----------
 //
-// The client normally talks to the record API directly. On some
-// desktop browsers the direct fetch from inside the space's embedded
-// frame never reaches the API even though the same browser can open
-// the API URL fine on its own. For those environments the client falls
-// back to these actions: the space server performs the exact same API
-// calls (attaching the shared API key server-side) and returns the
-// documents. The key below is the app's shared API key, the same one
-// shipped in the client bundle.
+// All client data access goes through these actions: the space server
+// performs the API calls (attaching the shared API key server-side)
+// and returns the documents, so the client never holds the key. The
+// key below is the app's shared API key and lives only here, on the
+// server side.
 
 const RECORD_API_BASE = "https://restaurant-record-api.kazoo1080.workers.dev/v1";
 const RECORD_API_KEY = "__SHARED_API_KEY__";
@@ -1374,9 +1370,8 @@ export const Actions = {
     },
   }),
 
-  // ----- record API proxy actions (fallback transport) -----
-  // Used only when the client's direct API fetch fails (e.g. the
-  // desktop embedded webview cannot reach the API host).
+  // ----- record API proxy actions -----
+  // All client data access goes through these actions.
   // Each mirrors one client-side fs* helper in client/src/firebase.ts.
 
   // API-level failures are returned in-band as `error` instead of
@@ -1384,7 +1379,7 @@ export const Actions = {
   // and the action itself stays a successful call rather than an
   // HTTP 500.
   fsProxyGetDoc: defineAction({
-    description: "予備経路: サーバー経由でデータAPIのドキュメントを1件取得します。クライアントの直接接続が失敗したときだけ使われます。",
+    description: "サーバー経由でデータAPIのドキュメントを1件取得します。",
     request: z.object({ path: z.string().trim().min(1).max(500) }),
     response: z.object({ data: fsDataSchema.nullable(), error: z.string().nullable() }),
     handler: async (_ctx, args): Promise<{ data: FsData | null; error: string | null }> => {
@@ -1398,7 +1393,7 @@ export const Actions = {
   }),
 
   fsProxyList: defineAction({
-    description: "予備経路: サーバー経由でデータAPIのコレクションを一覧取得します。クライアントの直接接続が失敗したときだけ使われます。",
+    description: "サーバー経由でデータAPIのコレクションを一覧取得します。",
     request: z.object({ path: z.string().trim().min(1).max(500) }),
     response: z.object({ docs: z.array(z.object({ id: z.string(), data: fsDataSchema })), error: z.string().nullable() }),
     handler: async (_ctx, args): Promise<{ docs: { id: string; data: FsData }[]; error: string | null }> => {
@@ -1412,7 +1407,7 @@ export const Actions = {
   }),
 
   fsProxySetDoc: defineAction({
-    description: "予備経路: サーバー経由でデータAPIのドキュメントを作成または部分更新します。クライアントの直接接続が失敗したときだけ使われます。",
+    description: "サーバー経由でデータAPIのドキュメントを作成または部分更新します。",
     request: z.object({ path: z.string().trim().min(1).max(500), data: fsDataSchema }),
     response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
     handler: async (_ctx, args): Promise<{ ok: boolean; error: string | null }> => {
@@ -1436,7 +1431,7 @@ export const Actions = {
   }),
 
   fsProxyAddDoc: defineAction({
-    description: "予備経路: サーバー経由でデータAPIのコレクションにドキュメントを追加します。クライアントの直接接続が失敗したときだけ使われます。",
+    description: "サーバー経由でデータAPIのコレクションにドキュメントを追加します。",
     request: z.object({
       collectionPath: z.string().trim().min(1).max(500),
       data: fsDataSchema,
@@ -1456,7 +1451,7 @@ export const Actions = {
   }),
 
   fsProxyDeleteDoc: defineAction({
-    description: "予備経路: サーバー経由でデータAPIのドキュメントを削除します。クライアントの直接接続が失敗したときだけ使われます。",
+    description: "サーバー経由でデータAPIのドキュメントを削除します。",
     request: z.object({ path: z.string().trim().min(1).max(500) }),
     response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
     handler: async (_ctx, args): Promise<{ ok: boolean; error: string | null }> => {
