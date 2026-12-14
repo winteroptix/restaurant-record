@@ -40,6 +40,79 @@ const TABS: { key: Tab; label: string; Icon: typeof IconList }[] = [
 
 const shopKey = (s: FShop) => `${s.ownerId}:${s.id}`;
 
+// --- おすすめ度順 (level) sorting helpers ---
+// Keys, in order: (1) max effective level in the group, (2) sum of
+// effective levels in the group, (3) popularity index from the
+// representative record, (4) newest createdAt. A single shop is a
+// group of one, so the same keys apply with its own values.
+function levelOf(s: FShop): number | null {
+  return s.userLevel ?? s.aiLevel;
+}
+function levelForMax(s: FShop): number {
+  return levelOf(s) ?? -1;
+}
+function levelForSum(s: FShop): number {
+  return levelOf(s) ?? 0;
+}
+function googleRatingIndex(rating: number | null): number {
+  if (rating === null) return 0;
+  if (rating >= 4.5) return 5;
+  if (rating >= 4.0) return 4;
+  if (rating >= 3.5) return 3;
+  if (rating >= 3.0) return 2;
+  return 1;
+}
+function tabelogIndex(score: number | null): number {
+  if (score === null) return 0;
+  if (score >= 3.7) return 5;
+  if (score >= 3.5) return 4;
+  if (score >= 3.3) return 3;
+  if (score >= 3.1) return 2;
+  return 1;
+}
+function googleReviewCountIndex(count: number | null): number {
+  if (count === null) return 0;
+  if (count >= 1000) return 5;
+  if (count >= 500) return 4;
+  if (count >= 200) return 3;
+  if (count >= 50) return 2;
+  return 1;
+}
+function popularityIndex(shop: Pick<FShop, "googleRating" | "tabelogScore" | "googleRatingCount">): number {
+  return googleRatingIndex(shop.googleRating) + tabelogIndex(shop.tabelogScore) + googleReviewCountIndex(shop.googleRatingCount);
+}
+function compareShopByLevel(a: FShop, b: FShop): number {
+  const maxDiff = levelForMax(b) - levelForMax(a);
+  if (maxDiff !== 0) return maxDiff;
+  const sumDiff = levelForSum(b) - levelForSum(a);
+  if (sumDiff !== 0) return sumDiff;
+  const popDiff = popularityIndex(b) - popularityIndex(a);
+  if (popDiff !== 0) return popDiff;
+  return b.createdAt.localeCompare(a.createdAt);
+}
+function groupMaxLevel(g: ShopGroup): number {
+  return Math.max(...g.shops.map(levelForMax));
+}
+function groupSumLevel(g: ShopGroup): number {
+  return g.shops.reduce((acc, s) => acc + levelForSum(s), 0);
+}
+function groupLatestCreatedAt(g: ShopGroup): string {
+  let latest = g.shops[0]?.createdAt ?? "";
+  for (const s of g.shops) {
+    if (s.createdAt > latest) latest = s.createdAt;
+  }
+  return latest;
+}
+function compareGroupByLevel(a: ShopGroup, b: ShopGroup): number {
+  const maxDiff = groupMaxLevel(b) - groupMaxLevel(a);
+  if (maxDiff !== 0) return maxDiff;
+  const sumDiff = groupSumLevel(b) - groupSumLevel(a);
+  if (sumDiff !== 0) return sumDiff;
+  const popDiff = popularityIndex(b.representative) - popularityIndex(a.representative);
+  if (popDiff !== 0) return popDiff;
+  return groupLatestCreatedAt(b).localeCompare(groupLatestCreatedAt(a));
+}
+
 // Update-stamp scopes covering everything the startup load reads:
 // my shops, my requests, my profile, the shared picks collection and
 // every followed friend's shops. The API accepts at most 32 scopes.
@@ -311,7 +384,7 @@ export function App() {
   // to their own shops; 「全員」/friend options stay one tap away.
   const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>("self");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const [sortMode, setSortMode] = useState<SortMode>("new");
+  const [sortMode, setSortMode] = useState<SortMode>("level");
   const [keyword, setKeyword] = useState("");
   const [aiQuery, setAiQuery] = useState("");
   const [aiResult, setAiResult] = useState<{ comments: Map<string, string>; note: string } | null>(null);
@@ -952,7 +1025,7 @@ export function App() {
     const kw = keyword.trim().toLowerCase();
     if (kw) list = list.filter((s) => s.name.toLowerCase().includes(kw) || s.memo.toLowerCase().includes(kw));
     const sorted = [...list];
-    if (sortMode === "level") sorted.sort((a, b) => ((b.userLevel ?? b.aiLevel) ?? -1) - ((a.userLevel ?? a.aiLevel) ?? -1));
+    if (sortMode === "level") sorted.sort(compareShopByLevel);
     else if (sortMode === "name") sorted.sort((a, b) => a.name.localeCompare(b.name, "ja"));
     return sorted;
   }, [allShops, aiResult, ownerFilter, statusFilter, keyword, sortMode]);
@@ -973,8 +1046,7 @@ export function App() {
       return [...groups].sort((a, b) => rank(a) - rank(b));
     }
     if (sortMode === "level") {
-      return [...groups].sort((a, b) =>
-        Math.max(...b.shops.map((s) => (s.userLevel ?? s.aiLevel) ?? -1)) - Math.max(...a.shops.map((s) => (s.userLevel ?? s.aiLevel) ?? -1)));
+      return [...groups].sort(compareGroupByLevel);
     }
     if (sortMode === "name") {
       return [...groups].sort((a, b) => a.representative.name.localeCompare(b.representative.name, "ja"));
