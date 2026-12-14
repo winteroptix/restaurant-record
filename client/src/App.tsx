@@ -975,7 +975,7 @@ export function App() {
           <div className="space-y-3">
             <SectionTitle>設定</SectionTitle>
             <SettingsPanel key={identity.displayName} identity={identity} onRename={rename} onImport={importShops} />
-            <p className="pt-1 text-center text-xs text-[var(--dim)]">アプリのバージョン：{APP_VERSION}</p>
+            <p className="pt-1 text-center text-xs text-[var(--dim)]">アプリのバージョン：{APP_VERSION}（自動更新に対応しています）</p>
           </div>
         )}
       </main>
