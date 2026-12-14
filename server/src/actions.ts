@@ -1462,6 +1462,32 @@ export const Actions = {
     },
   }),
 
+  // Update stamps for a set of scopes (shops:{userId},
+  // requests:{userId}, profile:{userId}, picks). The client compares
+  // them against the stamps stored with its on-device cache: when
+  // every scope matches, the cached display is still current and the
+  // startup data fetches can be skipped entirely.
+  fsProxyStamps: defineAction({
+    description: "サーバー経由でデータAPIの更新スタンプを取得します。スコープ（shops:{userId}、requests:{userId}、profile:{userId}、picks）ごとに、書き込みがあるたびに変わる文字列が返ります。クライアントは端末内キャッシュ保存時のスタンプと比較し、全て一致すれば起動時のデータ取得を省略します。APIキーはサーバー側でのみ付与されます。",
+    request: z.object({ scopes: z.array(z.string().trim().min(1).max(200)).min(1).max(32) }),
+    response: z.object({ stamps: z.record(z.string(), z.string()), error: z.string().nullable() }),
+    handler: async (_ctx, args): Promise<{ stamps: Record<string, string>; error: string | null }> => {
+      for (const s of args.scopes) {
+        if (s !== "picks" && !/^(shops|requests|profile):[A-Za-z0-9_-]+$/.test(s)) {
+          return { stamps: {}, error: "スコープが正しくありません。" };
+        }
+      }
+      const res = await fsServerFetch(`stamps?scopes=${encodeURIComponent(args.scopes.join(","))}`);
+      if (!res.ok) return { stamps: {}, error: await fsServerErrorMessage(res, "更新スタンプの取得") };
+      const body = (await res.json()) as { stamps?: Record<string, unknown> };
+      const stamps: Record<string, string> = {};
+      for (const [k, v] of Object.entries(body.stamps ?? {})) {
+        if (typeof v === "string") stamps[k] = v;
+      }
+      return { stamps, error: null };
+    },
+  }),
+
   // ----- host / visitor gating -----
   // The host is the first user who registered in this space. Their
   // profile (record-API userId + display name) is kept in the space DB so

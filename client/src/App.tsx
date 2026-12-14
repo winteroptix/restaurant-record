@@ -4,14 +4,14 @@ import { SafeAreaTopScrim, setFailureNoticeText } from "@hatch/space-sdk/client"
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api } from "./api";
+import { APP_VERSION } from "./appInfo";
 import { AiRequestList, GroupedShopCard, SectionTitle, Sheet, ShopForm, ShopGroupDetail, type AiRequestInput, type ShopPersist, type ShopSaveData } from "./components";
 import { groupShops, type ShopGroup } from "./shopGroups";
 import { FollowPanel, MapPanel, NearbyPanel, PicksPanel, SettingsPanel, type ImportItem, type PickBoard, type PickItem } from "./panels";
 import {
-decodeFollowCode, fsAddDoc, fsDeleteDoc, fsGetDoc, fsList, fsSetDoc, loadFollows, loadIdentity,
-newId, saveFollows, saveIdentity, type Follow, type Identity, type Plain,
+clearShopsCache, decodeFollowCode, fetchStamps, fsAddDoc, fsDeleteDoc, fsGetDoc, fsList, fsSetDoc, loadFollows, loadIdentity, loadShopsCache,
+newId, saveFollows, saveIdentity, saveShopsCache, type Follow, type Identity, type Plain,
 } from "./firebase";
-import { APP_VERSION } from "./appInfo";
 import type { AiShopRequest, FShop, PickRequest, PlaceCandidate } from "./shopTypes";
 import { IconChevronDown, IconChevronUp, IconCompass, IconList, IconMap, IconPlus, IconSearch, IconSettings, IconSparkle, IconUsers } from "./icons";
 
@@ -21,6 +21,8 @@ setFailureNoticeText((_error, message) => {
 });
 
 const FIELDS = actionFields<typeof Actions>();
+
+const LIST_PAGE_SIZE = 30;
 
 type Tab = "list" | "map" | "nearby" | "picks" | "follow" | "settings";
 type OwnerFilter = "all" | "self" | string;
@@ -37,6 +39,26 @@ const TABS: { key: Tab; label: string; Icon: typeof IconList }[] = [
 ];
 
 const shopKey = (s: FShop) => `${s.ownerId}:${s.id}`;
+
+// Update-stamp scopes covering everything the startup load reads:
+// my shops, my requests, my profile, the shared picks collection and
+// every followed friend's shops. The API accepts at most 32 scopes.
+function stampScopes(me: Identity, fl: Follow[]): string[] {
+  const scopes = [
+    `shops:${me.userId}`,
+    `requests:${me.userId}`,
+    `profile:${me.userId}`,
+    "picks",
+    ...fl.map((f) => `shops:${f.userId}`),
+  ];
+  return [...new Set(scopes)].slice(0, 32);
+}
+
+function sameIdSet(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const set = new Set(a);
+  return b.every((x) => set.has(x));
+}
 
 function str(v: Plain | undefined): string | null {
   return typeof v === "string" && v !== "" ? v : null;
@@ -193,7 +215,8 @@ function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string) 
   );
 }
 
-// Startup loading stages, in the order loadAll actually fetches them.
+// Startup loading stages, labelled after the loadAll sections (which
+// now fetch concurrently, so the label only ever moves forward).
 // There is no measurable byte-level progress, so the bar advances by
 // stage plus a slow elapsed-time creep, capped below 100% until the
 // load actually finishes and this screen unmounts.
@@ -240,12 +263,41 @@ export function App() {
   const [identity, setIdentity] = useState<Identity | null>(() => loadIdentity());
   const [booting, setBooting] = useState(true);
   const [follows, setFollows] = useState<Follow[]>(() => loadFollows());
-  const [myShops, setMyShops] = useState<FShop[]>([]);
-  const [aiRequests, setAiRequests] = useState<AiShopRequest[]>([]);
-  const [pickRequests, setPickRequests] = useState<PickRequest[]>([]);
-  const [friendShops, setFriendShops] = useState<FShop[]>([]);
-  const [picks, setPicks] = useState<PickBoard[]>([]);
-  const [loaded, setLoaded] = useState(false);
+  // Stale-while-revalidate: when this device holds a shops cache for
+  // the locally known identity, the first paint uses it (and counts
+  // as loaded, so no full-screen loading screen); loadAll then
+  // refreshes in the background and replaces the data. The cache is
+  // keyed by userId — loadShopsCache discards a cache written for a
+  // different ID.
+  const [initialCache] = useState(() => {
+    const id = loadIdentity();
+    return id ? loadShopsCache(id.userId) : null;
+  });
+  const [myShops, setMyShops] = useState<FShop[]>(() => initialCache?.myShops ?? []);
+  const [aiRequests, setAiRequests] = useState<AiShopRequest[]>(() => initialCache?.aiRequests ?? []);
+  const [pickRequests, setPickRequests] = useState<PickRequest[]>(() => initialCache?.pickRequests ?? []);
+  const [friendShops, setFriendShops] = useState<FShop[]>(() => initialCache?.friendShops ?? []);
+  // Latest friend shops as loadAll last produced them (starting from
+  // the cache). A friend whose background refetch fails keeps these
+  // records instead of dropping off the screen and out of the cache.
+  const friendShopsRef = useRef<FShop[]>(initialCache?.friendShops ?? []);
+  const [picks, setPicks] = useState<PickBoard[]>(() => (initialCache?.picks ?? []).filter((p) => new Date(p.expiresAt).getTime() > Date.now()));
+  const [loaded, setLoaded] = useState(() => initialCache !== null);
+  // Startup stamp validation runs once per identity, as a promise
+  // shared across effect re-runs; when it passes, the launch is
+  // served from the cache alone and later effect re-runs for the
+  // same identity (the boot restore re-sets it) must not fall back
+  // into a full load.
+  const stampGateRef = useRef<{
+    userId: string;
+    promise: Promise<{ validated: boolean; startStamps: Record<string, string> | null | undefined }>;
+  } | null>(null);
+  const cacheValidatedForRef = useRef<string | null>(null);
+  // Which userId the shops currently in state belong to. When the
+  // identity resolves to a different ID than the one the displayed
+  // (possibly cached) shops belong to, the state is re-hydrated from
+  // that ID's cache or cleared — another ID's shops are never shown.
+  const shopsOwnerRef = useRef<string | null>(initialCache ? (loadIdentity()?.userId ?? null) : null);
   const [loadStage, setLoadStage] = useState(0);
   const [loadError, setLoadError] = useState("");
   const [notice, setNotice] = useState("");
@@ -264,48 +316,95 @@ export function App() {
   const [aiQuery, setAiQuery] = useState("");
   const [aiResult, setAiResult] = useState<{ comments: Map<string, string>; note: string } | null>(null);
   const [requestsOpen, setRequestsOpen] = useState(false);
+  // List tab staged rendering: all shops stay in memory and grouping
+  // still runs over every record (the map keeps one pin per group for
+  // all groups); only the list tab's DOM starts with the first
+  // LIST_PAGE_SIZE groups and appends more as the user scrolls.
+  const [listShown, setListShown] = useState(LIST_PAGE_SIZE);
+  const listSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const allShops = useMemo(() => [...myShops, ...friendShops], [myShops, friendShops]);
 
-  const loadAll = useCallback(async (me: Identity, fl: Follow[]) => {
+  // All four loads are independent (the follow list itself is
+  // already known locally), so they run concurrently instead of
+  // waiting on each other; each section still lands in state as soon
+  // as its own fetch resolves. Only the load-stage label is shared,
+  // and it only ever moves forward.
+  // startStamps: the update stamps read at the very start of this
+  // load (the startup validation passes the ones it already read;
+  // undefined means loadAll reads them itself, concurrently with the
+  // fetches). They are stored with the refreshed cache so the next
+  // launch can validate against them. Null when stamps were unreadable.
+  const loadAll = useCallback(async (me: Identity, fl: Follow[], startStamps?: Record<string, string> | null) => {
     const errors: string[] = [];
-    setLoadStage(1);
-    try {
-      const docs = await fsList(`users/${me.userId}/shops`);
-      const shops = docs.map((d) => shopFromDoc(d.id, me.userId, null, d.data));
-      shops.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      setMyShops(shops);
-    } catch (e) {
-      errors.push(e instanceof Error ? e.message : "自分の店を読み込めませんでした。");
-    }
-    setLoadStage(2);
-    const friendAll: FShop[] = [];
-    for (const f of fl) {
+    const fetched: {
+      mine: FShop[] | null;
+      friends: FShop[] | null;
+      requests: AiShopRequest[] | null;
+      pickRequests: PickRequest[] | null;
+      picks: PickBoard[] | null;
+    } = { mine: null, friends: null, requests: null, pickRequests: null, picks: null };
+    const advanceStage = (n: number) => setLoadStage((s) => Math.max(s, n));
+    const stampsPromise = startStamps !== undefined
+      ? Promise.resolve(startStamps)
+      : fetchStamps(stampScopes(me, fl));
+
+    const loadMine = async () => {
+      advanceStage(1);
       try {
-        const docs = await fsList(`users/${f.userId}/shops`);
-        // Friends share only their visited shops: a friend's
-        // want-to-go records are their private memo and are excluded
-        // here at load time, so they never reach the list, detail,
-        // same-shop grouping, map, or nearby views.
-        for (const d of docs) {
-          if (d.data.status === "want") continue;
-          friendAll.push(shopFromDoc(d.id, f.userId, f.name, d.data));
+        const docs = await fsList(`users/${me.userId}/shops`);
+        const shops = docs.map((d) => shopFromDoc(d.id, me.userId, null, d.data));
+        shops.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        fetched.mine = shops;
+        setMyShops(shops);
+      } catch (e) {
+        errors.push(e instanceof Error ? e.message : "自分の店を読み込めませんでした。");
+      }
+    };
+
+    const loadFriends = async () => {
+      advanceStage(2);
+      // Every followed friend's shops are fetched at the same time,
+      // not one friend after another.
+      const failedIds = new Set<string>();
+      const perFriend = await Promise.all(fl.map(async (f) => {
+        const mine: FShop[] = [];
+        try {
+          const docs = await fsList(`users/${f.userId}/shops`);
+          // Friends share only their visited shops: a friend's
+          // want-to-go records are their private memo and are excluded
+          // here at load time, so they never reach the list, detail,
+          // same-shop grouping, map, or nearby views.
+          for (const d of docs) {
+            if (d.data.status === "want") continue;
+            mine.push(shopFromDoc(d.id, f.userId, f.name, d.data));
+          }
+        } catch {
+          // A failed refetch must not wipe this friend's shops from
+          // the display or the cache: their last known records are
+          // retained below, and the cache is left un-overwritten.
+          failedIds.add(f.userId);
         }
-      } catch { /* a friend's collection may be unreadable; skip it */ }
-    }
-    friendAll.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    setFriendShops(friendAll);
+        return mine;
+      }));
+      const friendAll = perFriend.flat();
+      if (failedIds.size > 0) {
+        friendAll.push(...friendShopsRef.current.filter((s) => failedIds.has(s.ownerId)));
+      } else {
+        fetched.friends = friendAll;
+      }
+      friendAll.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      friendShopsRef.current = friendAll;
+      setFriendShops(friendAll);
+    };
 
     // My shop registration requests — the only way shops are added.
     // The collection is shared, so filter to my own here. When a
     // request flips to done, the shop itself arrives via
-    // users/{me}/shops above. Finished (done) requests are history
-    // the user no longer needs: they are deleted on sight
-    // (best-effort) and never shown, so the request bar only lists
-    // requests that still need the user's attention (pending,
-    // ambiguous, not_found, error).
-    setLoadStage(3);
-    try {
+    // users/{me}/shops above.
+    const loadRequests = async () => {
+      advanceStage(3);
+      try {
       const docs = await fsList("ai_requests");
       const mineDocs = docs.filter((d) => str(d.data.userId) === me.userId);
       // Pickup requests share the ai_requests collection with
@@ -329,6 +428,7 @@ export function App() {
           sharedWith: strArray(d.data.sharedWith) ?? [],
         }));
       myPickReqs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      fetched.pickRequests = myPickReqs;
       setPickRequests(myPickReqs);
       const mine = mineDocs
         .filter((d) => str(d.data.kind) !== "pick")
@@ -348,13 +448,21 @@ export function App() {
           createdAt: str(d.data.createdAt) ?? new Date(0).toISOString(),
         }));
       mine.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      // Finished (done) requests are deleted on sight (best-effort),
+      // like expired pickup boards below, and never enter the list;
+      // pending / ambiguous / not_found / error requests stay.
+      const visible: AiShopRequest[] = [];
       for (const r of mine) {
         if (r.state === "done") {
           try { await fsDeleteDoc(`ai_requests/${r.id}`); } catch { /* cleanup is best-effort */ }
+          continue;
         }
+        visible.push(r);
       }
-      setAiRequests(mine.filter((r) => r.state !== "done"));
-    } catch { /* ai_requests not readable yet (rules): the form reports write errors itself */ }
+      fetched.requests = visible;
+      setAiRequests(visible);
+      } catch { /* ai_requests not readable yet (rules): the form reports write errors itself */ }
+    };
 
     // Finished pickup boards: picks/{pickId} written by the chat-side
     // AI processor, with the candidate shops embedded as a shops
@@ -362,12 +470,15 @@ export function App() {
     // board's sharedWith (legacy boards without that field: all of
     // the owner's followers) until expiry;
     // my own expired boards are deleted on sight (best-effort).
-    setLoadStage(4);
+    const loadPicks = async () => {
+      advanceStage(4);
     const allowed = new Set([me.userId, ...fl.map((f) => f.userId)]);
     const nameOf = (uid: string) => (uid === me.userId ? me.displayName : fl.find((f) => f.userId === uid)?.name ?? "");
     const boards: PickBoard[] = [];
+    let picksOk = false;
     try {
       const docs = await fsList("picks");
+      picksOk = true;
       for (const d of docs) {
         const ownerId = str(d.data.ownerId) ?? "";
         const expiresAt = str(d.data.expiresAt) ?? "";
@@ -415,9 +526,36 @@ export function App() {
           sharedWith,
         });
       }
-    } catch { /* picks collection not readable yet (rules) */ }
-    boards.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    setPicks(boards);
+      } catch { /* picks collection not readable yet (rules) */ }
+      boards.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      // Only a successful read replaces the boards (and may enter
+      // the cache); a failed one keeps what is already shown.
+      if (picksOk) {
+        fetched.picks = boards;
+        setPicks(boards);
+      }
+    };
+
+    await Promise.all([loadMine(), loadFriends(), loadRequests(), loadPicks()]);
+    // Refresh the on-device cache only when every section actually
+    // loaded; a load with any failed section leaves the previous
+    // cache — and the cached display built from it — untouched. The
+    // stamps stored are the ones read at the start of this load, so
+    // a write that landed mid-load still shows up as a stamp change
+    // on the next launch and triggers a refetch there.
+    const stamps = await stampsPromise;
+    if (fetched.mine !== null && fetched.friends !== null && fetched.requests !== null && fetched.pickRequests !== null && fetched.picks !== null) {
+      saveShopsCache({
+        userId: me.userId,
+        myShops: fetched.mine,
+        friendShops: fetched.friends,
+        aiRequests: fetched.requests,
+        pickRequests: fetched.pickRequests,
+        picks: fetched.picks,
+        stamps,
+        followUserIds: fl.map((f) => f.userId),
+      });
+    }
     setLoaded(true);
     setLoadError(errors[0] ?? "");
   }, []);
@@ -457,9 +595,76 @@ export function App() {
 
   useEffect(() => {
     if (!identity) return;
-    void loadAll(identity, followsRef.current);
+    // The identity resolved to a different ID than the shops on
+    // screen belong to (e.g. boot restored the space's owner ID over
+    // a device-local one): swap in that ID's cache if there is one,
+    // otherwise clear rather than show another ID's shops while the
+    // fresh load runs.
+    if (shopsOwnerRef.current !== identity.userId) {
+      const switching = shopsOwnerRef.current !== null;
+      shopsOwnerRef.current = identity.userId;
+      const cache = loadShopsCache(identity.userId);
+      if (cache) {
+        setMyShops(cache.myShops);
+        setFriendShops(cache.friendShops);
+        friendShopsRef.current = cache.friendShops;
+        setAiRequests(cache.aiRequests);
+        setPickRequests(cache.pickRequests);
+        setPicks(cache.picks.filter((p) => new Date(p.expiresAt).getTime() > Date.now()));
+        setLoaded(true);
+      } else if (switching) {
+        setMyShops([]);
+        setFriendShops([]);
+        friendShopsRef.current = [];
+        setLoaded(false);
+      }
+    }
+    let cancelled = false;
+    if (cacheValidatedForRef.current === identity.userId) {
+      // This launch already proved the cache current via stamps;
+      // the boot restore re-running this effect must not undo that.
+      setLoaded(true);
+    } else {
+      // Once per identity per launch: when a cache with stamps
+      // exists for exactly the current follow set, read the current
+      // stamps (one call). If every scope matches the stamps stored
+      // with the cache, nothing has been written since — skip the
+      // data load entirely and keep showing the cache. Any mismatch,
+      // a missing scope, a changed follow set, or a failed stamps
+      // read falls through to the full parallel load, which stores
+      // these start-of-load stamps with the new cache. The check is
+      // kept as a shared promise per identity so an effect re-run
+      // (the boot restore re-sets the identity) awaits the same
+      // check instead of restarting or cancelling it.
+      if (!stampGateRef.current || stampGateRef.current.userId !== identity.userId) {
+        const me = identity;
+        const flNow = followsRef.current;
+        const promise = (async (): Promise<{ validated: boolean; startStamps: Record<string, string> | null | undefined }> => {
+          const cache = loadShopsCache(me.userId);
+          if (cache?.stamps && cache.followUserIds && sameIdSet(cache.followUserIds, flNow.map((f) => f.userId))) {
+            const scopes = stampScopes(me, flNow);
+            const stamps = await fetchStamps(scopes);
+            if (stamps && scopes.every((s) => typeof stamps[s] === "string" && stamps[s] === cache.stamps?.[s])) {
+              return { validated: true, startStamps: undefined };
+            }
+            return { validated: false, startStamps: stamps };
+          }
+          return { validated: false, startStamps: undefined };
+        })();
+        stampGateRef.current = { userId: identity.userId, promise };
+      }
+      void stampGateRef.current.promise.then(({ validated, startStamps }) => {
+        if (cancelled) return;
+        if (validated) {
+          cacheValidatedForRef.current = identity.userId;
+          setLoaded(true);
+        } else if (cacheValidatedForRef.current !== identity.userId) {
+          void loadAll(identity, followsRef.current, startStamps);
+        }
+      });
+    }
     const timer = setInterval(() => { void loadAll(identity, followsRef.current); }, 20000);
-    return () => clearInterval(timer);
+    return () => { cancelled = true; clearInterval(timer); };
   }, [identity, loadAll]);
 
   const refresh = useCallback(() => { if (identity) void loadAll(identity, followsRef.current); }, [identity, loadAll]);
@@ -657,6 +862,12 @@ export function App() {
     const next = [...followsRef.current, { name: payload.name, userId: payload.userId, code }];
     setFollows(next);
     saveFollows(next);
+    // The follow set changed inside the app: the cache (and any
+    // stamp validation based on the old set) is discarded and the
+    // normal full load takes over.
+    clearShopsCache();
+    stampGateRef.current = null;
+    cacheValidatedForRef.current = null;
     if (identity) void loadAll(identity, next);
     return payload.name;
   }, [identity, loadAll]);
@@ -665,8 +876,13 @@ export function App() {
     const next = followsRef.current.filter((f) => f.userId !== userId);
     setFollows(next);
     saveFollows(next);
-    refresh();
-  }, [refresh]);
+    // Same as registering a follow: discard the cache and reload
+    // normally with the new follow set.
+    clearShopsCache();
+    stampGateRef.current = null;
+    cacheValidatedForRef.current = null;
+    if (identity) void loadAll(identity, next);
+  }, [identity, loadAll]);
 
   const rename = useCallback(async (name: string) => {
     if (!identity) return;
@@ -768,6 +984,29 @@ export function App() {
 
   const allGroups = useMemo(() => groupShops(allShops), [allShops]);
 
+  // Any change to the search / filter / sort conditions restarts the
+  // staged list rendering from the first page.
+  useEffect(() => {
+    setListShown(LIST_PAGE_SIZE);
+  }, [keyword, ownerFilter, statusFilter, sortMode, aiResult]);
+
+  // Append the next page of groups when the list's end approaches the
+  // viewport. The sentinel only exists while more groups remain, and
+  // the effect re-runs when the tab or the remaining count changes.
+  const listHasMore = tab === "list" && visibleGroups.length > listShown;
+  useEffect(() => {
+    if (!listHasMore) return;
+    const el = listSentinelRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        setListShown((n) => n + LIST_PAGE_SIZE);
+      }
+    }, { rootMargin: "600px 0px" });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [listHasMore, listShown]);
+
   // selectedKey holds a group key. The list tab resolves it against
   // the filtered groups, the map tab against every group.
   const selectedListGroup = selectedKey === null ? null
@@ -775,7 +1014,11 @@ export function App() {
   const selectedMapGroup = selectedKey === null ? null
     : allGroups.find((g) => g.key === selectedKey) ?? null;
 
-  if (booting) {
+  // While booting, a device that already has an identity and a shops
+  // cache goes straight to the cached view (the boot restore and the
+  // background refresh catch up behind it); only a cold start with
+  // nothing to show gets the full-screen loading screen.
+  if (booting && !(identity && loaded)) {
     return (
       <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
@@ -909,23 +1152,36 @@ export function App() {
             ) : visibleGroups.length === 0 ? (
               <p className="py-6 text-center text-sm text-[var(--dim)]">条件に合う店がありません。</p>
             ) : (
-              <ul className="space-y-2">
-                {visibleGroups.map((group) => (
-                  <li key={group.key}>
-                    <GroupedShopCard group={group} selected={selectedKey === group.key} onSelect={() => openGroup(group)} />
-                    {aiResult && group.shops.map((s) => {
-                      const comment = aiResult.comments.get(shopKey(s));
-                      if (!comment) return null;
-                      return (
-                        <p key={shopKey(s)} className="mt-1 px-1 text-sm leading-relaxed text-[var(--dim)]">
-                          {group.shops.length > 1 && <span className="font-medium">{s.ownerName === null ? "自分" : `${s.ownerName}さん`}: </span>}
-                          {comment}
-                        </p>
-                      );
-                    })}
-                  </li>
-                ))}
-              </ul>
+              <>
+                <ul className="space-y-2">
+                  {visibleGroups.slice(0, listShown).map((group) => (
+                    <li key={group.key}>
+                      <GroupedShopCard group={group} selected={selectedKey === group.key} onSelect={() => openGroup(group)} />
+                      {aiResult && group.shops.map((s) => {
+                        const comment = aiResult.comments.get(shopKey(s));
+                        if (!comment) return null;
+                        return (
+                          <p key={shopKey(s)} className="mt-1 px-1 text-sm leading-relaxed text-[var(--dim)]">
+                            {group.shops.length > 1 && <span className="font-medium">{s.ownerName === null ? "自分" : `${s.ownerName}さん`}: </span>}
+                            {comment}
+                          </p>
+                        );
+                      })}
+                    </li>
+                  ))}
+                </ul>
+                {visibleGroups.length > listShown && (
+                  <div ref={listSentinelRef} className="pt-1 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setListShown((n) => n + LIST_PAGE_SIZE)}
+                      className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-medium"
+                    >
+                      もっと見る（残り{visibleGroups.length - listShown}件）
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
@@ -1010,7 +1266,6 @@ export function App() {
           <ShopForm onSave={addShop} onDone={() => setAdding(false)} aiRequest={{ requests: aiRequests, onSubmit: submitAiRequest, onDelete: deleteAiRequest, existingShopNames: myShopNames }} />
         </Sheet>
       )}
-
     </div>
   );
 }

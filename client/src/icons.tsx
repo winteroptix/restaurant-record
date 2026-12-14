@@ -6,6 +6,7 @@ export {
   Map as IconMap,
   MapPin as IconPin,
   Compass as IconCompass,
+  User as IconUser,
   Users as IconUsers,
   Settings as IconSettings,
   Search as IconSearch,

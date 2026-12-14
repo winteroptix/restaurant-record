@@ -104,7 +104,7 @@ export function ShopCard({ shop, selected, onSelect }: { shop: FShop; selected?:
     >
       <div className="flex gap-3">
         {shop.photoUrl && (
-          <img src={shop.photoUrl} alt={`${shop.name}の写真`} className="h-16 w-16 shrink-0 rounded-lg object-cover" />
+          <img src={shop.photoUrl} alt={`${shop.name}の写真`} loading="lazy" decoding="async" className="h-16 w-16 shrink-0 rounded-lg object-cover" />
         )}
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline justify-between gap-2">
@@ -175,7 +175,7 @@ export function GroupedShopCard({ group, selected, onSelect }: { group: ShopGrou
     >
       <div className="flex gap-3">
         {photoShop.photoUrl && (
-          <img src={photoShop.photoUrl} alt={`${rep.name}の写真`} className="h-16 w-16 shrink-0 rounded-lg object-cover" />
+          <img src={photoShop.photoUrl} alt={`${rep.name}の写真`} loading="lazy" decoding="async" className="h-16 w-16 shrink-0 rounded-lg object-cover" />
         )}
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline justify-between gap-2">
@@ -495,7 +495,7 @@ export function AiRequestList({ requests, onDelete, existingShopNames }: { reque
           return (
             <li key={r.id} className="flex items-start justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2">
               <div className="flex min-w-0 gap-2">
-                {r.photoUrl && <img src={r.photoUrl} alt="" className="h-10 w-10 shrink-0 rounded-md object-cover" />}
+                {r.photoUrl && <img src={r.photoUrl} alt="" loading="lazy" decoding="async" className="h-10 w-10 shrink-0 rounded-md object-cover" />}
                 <div className="min-w-0">
                   <p className="text-sm font-medium leading-snug">
                     {r.name}

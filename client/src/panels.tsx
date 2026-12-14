@@ -8,9 +8,9 @@ import jsQR from "jsqr";
 import { api, type ApiResponse } from "./api";
 import { directionsUrl, formatScore, friendPinColor, GroupedShopCard, groupPinColor, SectionTitle } from "./components";
 import type { PickRequest } from "./shopTypes";
-import type { ShopGroup } from "./shopGroups";
+import { registrantNames, type ShopGroup } from "./shopGroups";
 import { decodeFollowCode, encodeFollowCode, type Follow, type Identity } from "./firebase";
-import { IconCamera, IconClock, IconCopy, IconExternal, IconNav, IconQr, IconSparkle, IconStar, IconTrash, IconUpload, IconUsers } from "./icons";
+import { IconCamera, IconClock, IconCopy, IconExternal, IconNav, IconQr, IconSparkle, IconStar, IconTrash, IconUpload, IconUser, IconUsers } from "./icons";
 
 const FIELDS = actionFields<typeof Actions>();
 type NearbyPlace = ApiResponse<typeof api, "searchNearbyOpen">["places"][number];
@@ -57,7 +57,18 @@ marker={(place, index, selected) => {
 const group = mapped[index];
 const color = group? groupPinColor(group, friendNames): "#888";
 const size = selected? 34: 28;
-return `<div title="${escapeHtml(place.label)}" style="width:${size}px;height:${size}px;border-radius:9999px;background:${color};color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.35)">${index + 1}</div>`;
+// When several people registered the same shop, the pin alone
+// (colored by registrant priority) looks like a single person's
+// shop, so a pill-shaped badge at the pin's top-right corner —
+// a person icon plus the count — shows how many distinct people
+// registered it. The pill shape and icon keep it visually distinct
+// from the pin itself, which is a circle holding the list number.
+const people = group? registrantNames(group).length: 1;
+const personIcon = `<svg width="11" height="11" viewBox="0 0 24 24" fill="#fff" aria-hidden="true" style="display:block;flex:none"><circle cx="12" cy="7.5" r="3.8"/><path d="M4.6 20.1c.8-3.3 3.7-5.1 7.4-5.1s6.6 1.8 7.4 5.1c.1.5-.3.9-.8.9H5.4c-.5 0-.9-.4-.8-.9z"/></svg>`;
+const badge = people > 1
+? `<span style="position:absolute;top:-7px;right:-10px;height:18px;padding:0 6px 0 4px;box-sizing:border-box;border-radius:9999px;background:#26201a;color:#fff;display:flex;align-items:center;justify-content:center;gap:2px;font-size:11px;font-weight:700;line-height:1;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.4);white-space:nowrap">${personIcon}${people}</span>`
+: "";
+return `<div title="${escapeHtml(place.label)}" style="position:relative;width:${size}px;height:${size}px"><div style="width:100%;height:100%;border-radius:9999px;background:${color};color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.35);box-sizing:border-box">${index + 1}</div>${badge}</div>`;
 }}
 />
 )}
@@ -67,6 +78,9 @@ return `<div title="${escapeHtml(place.label)}" style="width:${size}px;height:${
 {friendNames.map((n) => (
 <span key={n} className="flex items-center gap-1"><span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: friendPinColor(n, friendNames)}} />{n}さんの店</span>
 ))}
+{mapped.some((g) => registrantNames(g).length > 1) && (
+<span className="flex items-center gap-1"><span className="flex h-[18px] items-center justify-center gap-0.5 rounded-full border-2 border-white px-1.5 text-[10px] font-bold text-white shadow-sm" style={{ backgroundColor: "#26201a"}}><IconUser className="h-2.5 w-2.5" strokeWidth={2.5} aria-hidden="true" />2</span>ピンの右上のバッジは登録した人数</span>
+)}
 </div>
 {selectedGroup && (
 <p className="text-sm">
@@ -541,7 +555,7 @@ const saved = (item.googlePlaceId !== null && savedKeys.has(item.googlePlaceId))
 const tabelogHref = item.tabelogUrl && /^https?:\/\//i.test(item.tabelogUrl.trim()) ? item.tabelogUrl.trim() : null;
 return (
 <li key={item.id} className="overflow-hidden rounded-lg border border-[var(--border)]">
-{item.photoUrl && <img src={item.photoUrl} alt={`${item.name}の写真`} className="h-44 w-full object-cover" />}
+{item.photoUrl && <img src={item.photoUrl} alt={`${item.name}の写真`} loading="lazy" decoding="async" className="h-44 w-full object-cover" />}
 <div className="p-3">
 <div className="flex items-baseline justify-between gap-2">
 <span className="font-medium">{item.name}</span>

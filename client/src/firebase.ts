@@ -8,7 +8,8 @@
 // and replaced with a reference.
 
 import { api } from "./api";
-
+import type { AiShopRequest, FShop, PickRequest } from "./shopTypes";
+import type { PickBoard } from "./panels";
 
 export type Plain = string | number | boolean | null | Plain[] | { [k: string]: Plain };
 
@@ -124,6 +125,89 @@ export function decodeFollowCode(code: string): { name: string; userId: string }
   } catch {
     throw new Error("フォローコードを読み取れませんでした。コード全体がコピーできているか確認してください（旧形式のコードは使えません）。");
   }
+}
+
+// ---------- shops cache (stale-while-revalidate) ----------
+// The last fully successful load (own + followed friends' shops, my
+// requests, and the pickup boards) is kept on this device so the
+// next launch can paint instantly from the cache while the fresh
+// data loads in the background and replaces it. The cache also
+// stores the API update stamps read at the start of that load: when
+// the current stamps still match on every scope, the launch skips
+// the data load entirely. The cache is bound to one userId: a cache
+// written for a different ID is discarded on read, never shown.
+// Identity and follows already live in localStorage (above) and are
+// not duplicated here.
+
+export interface ShopsCache {
+  userId: string;
+  myShops: FShop[];
+  friendShops: FShop[];
+  aiRequests: AiShopRequest[];
+  pickRequests: PickRequest[];
+  picks: PickBoard[];
+  // The API update stamps read at the start of the load that produced
+  // this cache, and the followed userIds at that moment. On the next
+  // launch the current stamps are fetched once and compared: only
+  // when every scope matches AND the follow set is unchanged is the
+  // cache trusted as-is (no data fetch at all). Null when the load
+  // could not read stamps (older caches have neither field) — such a
+  // cache can be displayed but never validates.
+  stamps: Record<string, string> | null;
+  followUserIds: string[] | null;
+}
+
+const SHOPS_CACHE_KEY = "rr_shops_cache_v1";
+
+export function loadShopsCache(userId: string): ShopsCache | null {
+  try {
+    const raw = localStorage.getItem(SHOPS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ShopsCache>;
+    if (parsed.userId !== userId) {
+      localStorage.removeItem(SHOPS_CACHE_KEY);
+      return null;
+    }
+    if (!Array.isArray(parsed.myShops) || !Array.isArray(parsed.friendShops)) return null;
+    const stamps = parsed.stamps && typeof parsed.stamps === "object" && !Array.isArray(parsed.stamps)
+      ? parsed.stamps
+      : null;
+    const followUserIds = Array.isArray(parsed.followUserIds)
+      ? parsed.followUserIds.filter((x): x is string => typeof x === "string")
+      : null;
+    return {
+      userId,
+      myShops: parsed.myShops,
+      friendShops: parsed.friendShops,
+      aiRequests: Array.isArray(parsed.aiRequests) ? parsed.aiRequests : [],
+      pickRequests: Array.isArray(parsed.pickRequests) ? parsed.pickRequests : [],
+      picks: Array.isArray(parsed.picks) ? parsed.picks : [],
+      stamps,
+      followUserIds,
+    };
+  } catch { return null; }
+}
+
+export function saveShopsCache(cache: ShopsCache): void {
+  try {
+    localStorage.setItem(SHOPS_CACHE_KEY, JSON.stringify(cache));
+  } catch { /* storage full or unavailable: the cache is only an accelerator */ }
+}
+
+export function clearShopsCache(): void {
+  try { localStorage.removeItem(SHOPS_CACHE_KEY); } catch { /* ignore */ }
+}
+
+/** Current update stamps for the given scopes, or null when the
+ * stamps could not be read (the caller then falls back to a full
+ * load). Goes through the server proxy like every other data call. */
+export async function fetchStamps(scopes: string[]): Promise<Record<string, string> | null> {
+  if (scopes.length === 0) return null;
+  try {
+    const result = await api.fsProxyStamps({ scopes });
+    if (result.error) return null;
+    return result.stamps;
+  } catch { return null; }
 }
 
 // Local mirror for picks, used only when the picks collection is not
