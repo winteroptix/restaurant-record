@@ -6,7 +6,7 @@ import type { Actions } from "../../server/src/actions";
 import QRCode from "qrcode";
 import jsQR from "jsqr";
 import { api, type ApiResponse } from "./api";
-import { directionsUrl, formatScore, friendPinColor, GroupedShopCard, groupPinColor, SectionTitle } from "./components";
+import { directionsUrl, formatScore, FRIEND_PIN_COLOR, GroupedShopCard, groupPinColor, SectionTitle } from "./components";
 import type { PickRequest } from "./shopTypes";
 import { registrantNames, type ShopGroup } from "./shopGroups";
 import { decodeFollowCode, encodeFollowCode, type Follow, type Identity } from "./firebase";
@@ -28,11 +28,10 @@ export function MapPanel({ groups, selectedKey, onSelect, detail }: { groups: Sh
 const [unavailable, setUnavailable] = useState(false);
 const mapped = groups.filter((g) => g.pinShop!== null);
 const unmappedCount = groups.reduce((n, g) => n + (g.pinShop === null? g.shops.length: 0), 0);
-// Friend names in first-appearance order across the mapped groups:
-// this order assigns each friend their pin color (see groupPinColor)
-// and drives the legend below.
-const friendNames: string[] = [];
-for (const g of mapped) for (const s of g.shops) if (s.ownerName && !friendNames.includes(s.ownerName)) friendNames.push(s.ownerName);
+// Whether any mapped group contains a friend's shop. All friends
+// share one pin color and one legend entry (友人の店) — the legend
+// never splits friends out by name.
+const hasFriendShop = mapped.some((g) => g.shops.some((s) => s.ownerName));
 const selectedIndex = selectedKey === null? null: mapped.findIndex((g) => g.key === selectedKey);
 const selectedGroup = selectedKey === null? null: groups.find((g) => g.key === selectedKey)?? null;
 
@@ -55,7 +54,7 @@ onSelectPlace={(index) => onSelect(index === null? null: mapped[index]?.key?? nu
 onUnavailable={() => setUnavailable(true)}
 marker={(place, index, selected) => {
 const group = mapped[index];
-const color = group? groupPinColor(group, friendNames): "#888";
+const color = group? groupPinColor(group): "#888";
 const size = selected? 34: 28;
 // When several people registered the same shop, the pin alone
 // (colored by registrant priority) looks like a single person's
@@ -75,9 +74,9 @@ return `<div title="${escapeHtml(place.label)}" style="position:relative;width:$
 <div className="flex flex-wrap gap-3 text-xs text-[var(--dim)]">
 <span className="flex items-center gap-1"><span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: "var(--accent)"}} />自分の店（行った）</span>
 <span className="flex items-center gap-1"><span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: "var(--accent-want)"}} />自分の店（行きたい）</span>
-{friendNames.map((n) => (
-<span key={n} className="flex items-center gap-1"><span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: friendPinColor(n, friendNames)}} />{n}さんの店</span>
-))}
+{hasFriendShop && (
+<span className="flex items-center gap-1"><span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: FRIEND_PIN_COLOR}} />友人の店</span>
+)}
 {mapped.some((g) => registrantNames(g).length > 1) && (
 <span className="flex items-center gap-1"><span className="flex h-[18px] items-center justify-center gap-0.5 rounded-full border-2 border-white px-1.5 text-[10px] font-bold text-white shadow-sm" style={{ backgroundColor: "#26201a"}}><IconUser className="h-2.5 w-2.5" strokeWidth={2.5} aria-hidden="true" />2</span>ピンの右上のバッジは登録した人数</span>
 )}
@@ -97,7 +96,7 @@ return `<div title="${escapeHtml(place.label)}" style="position:relative;width:$
 <ul className="space-y-2">
 {mapped.map((group, i) => (
 <li key={group.key} className="flex items-center gap-2">
-<span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white" style={{ backgroundColor: groupPinColor(group, friendNames)}}>{i + 1}</span>
+<span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white" style={{ backgroundColor: groupPinColor(group)}}>{i + 1}</span>
 <div className="min-w-0 flex-1"><GroupedShopCard group={group} selected={selectedKey === group.key} onSelect={() => onSelect(group.key)} /></div>
 </li>
 ))}

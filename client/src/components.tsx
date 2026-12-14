@@ -19,40 +19,30 @@ export function statusColor(shop: Pick<FShop, "status" | "ownerName">): string {
 }
 
 export function statusLabel(shop: Pick<FShop, "status" | "ownerName">): string {
-  if (shop.ownerName) return `${shop.ownerName}さんのおすすめ`;
+  // A friend's shop is always labelled as a friend's recommendation,
+  // never as a specific person's: the green badge is one shared
+  // category for every followed friend. Who exactly registered the
+  // shop is still shown by the card's registrant label
+  // (registrantLabel / 「○○さんの記録」 in the grouped detail).
+  if (shop.ownerName) return "友人のおすすめ";
   return shop.status === "visited" ? "行った" : "行きたい";
 }
 
-// Map pin colors per registrant. The user's own shops keep the long-
-// standing status colors (行った = accent, 行きたい = accent-want);
-// each followed friend gets their own color from this palette, assigned
-// by their position in the friend-name order, so a pin's owner is
-// recognizable at a glance. The first palette entry matches the
-// historical friend color (--accent-friend).
-export const FRIEND_PIN_COLORS = ["#5b7a3e", "#7c4dab", "#1f7a8c", "#c26a1b", "#b03a6b", "#4a5db0"];
-
-export function friendPinColor(name: string, friendNames: string[]): string {
-  const i = friendNames.indexOf(name);
-  return FRIEND_PIN_COLORS[(i < 0 ? 0 : i) % FRIEND_PIN_COLORS.length] as string;
-}
+// Map pin colors. The user's own shops keep the long-standing status
+// colors (行った = accent, 行きたい = accent-want); every followed
+// friend shares this single green — pins are not colored per friend.
+// Who registered a shop is told by the card / detail registrant
+// labels, not by the pin color.
+export const FRIEND_PIN_COLOR = "#5b7a3e";
 
 // One pin stands for a whole group. When the user registered the shop
 // themselves, the pin takes their own color (by their record's status)
-// even if friends registered it too; a friends-only group takes the
-// color of the earliest friend (in friendNames order) in the group.
-export function groupPinColor(group: ShopGroup, friendNames: string[]): string {
+// even if friends registered it too; a friends-only group always
+// takes the shared friend green.
+export function groupPinColor(group: ShopGroup): string {
   const own = group.shops.find((s) => s.ownerName === null);
   if (own) return statusColor(own);
-  let best: FShop | null = null;
-  let bestIdx = Number.POSITIVE_INFINITY;
-  for (const s of group.shops) {
-    if (!s.ownerName) continue;
-    const idx = friendNames.indexOf(s.ownerName);
-    const v = idx < 0 ? Number.MAX_SAFE_INTEGER : idx;
-    if (v < bestIdx) { bestIdx = v; best = s; }
-  }
-  const target = best ?? group.shops[0];
-  return target?.ownerName ? friendPinColor(target.ownerName, friendNames) : "var(--accent-friend)";
+  return FRIEND_PIN_COLOR;
 }
 
 export function mapsSearchUrl(name: string, address: string | null): string {
