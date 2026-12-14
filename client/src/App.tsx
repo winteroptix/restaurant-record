@@ -40,6 +40,38 @@ const TABS: { key: Tab; label: string; Icon: typeof IconList }[] = [
 
 const shopKey = (s: FShop) => `${s.ownerId}:${s.id}`;
 
+// --- エリア (prefecture) filter helpers ---
+// The 47 prefectures in the standard north-to-south order; the area
+// select lists only the ones actually present, in this order.
+const PREFECTURES = [
+  "北海道", "青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県",
+  "茨城県", "栃木県", "群馬県", "埼玉県", "千葉県", "東京都", "神奈川県",
+  "新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県", "岐阜県",
+  "静岡県", "愛知県", "三重県", "滋賀県", "京都府", "大阪府", "兵庫県",
+  "奈良県", "和歌山県", "鳥取県", "島根県", "岡山県", "広島県", "山口県",
+  "徳島県", "香川県", "愛媛県", "高知県", "福岡県", "佐賀県", "長崎県",
+  "熊本県", "大分県", "宮崎県", "鹿児島県", "沖縄県",
+] as const;
+
+// A shop's prefecture is read off the head of its address. Stored
+// addresses usually carry a leading "日本、" and/or a postal code
+// ("〒NNN-NNNN ") before the prefecture name, so both prefixes are
+// stripped (in either order) before matching; an address that does
+// not start with one of the 47 prefecture names has no area.
+function prefectureOf(address: string | null): string | null {
+  if (!address) return null;
+  let a = address.trim();
+  for (let i = 0; i < 2; i++) {
+    const stripped = a.replace(/^日本[、,]\s*/, "").replace(/^〒\s*\d{3}-\d{4}\s*/, "");
+    if (stripped === a) break;
+    a = stripped;
+  }
+  for (const p of PREFECTURES) {
+    if (a.startsWith(p)) return p;
+  }
+  return null;
+}
+
 // --- おすすめ度順 (level) sorting helpers ---
 // Keys, in order: (1) max effective level in the group, (2) sum of
 // effective levels in the group, (3) popularity index from the
@@ -384,6 +416,8 @@ export function App() {
   // to their own shops; 「全員」/friend options stay one tap away.
   const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>("self");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  // "all" or one prefecture name from PREFECTURES.
+  const [areaFilter, setAreaFilter] = useState<string>("all");
   const [sortMode, setSortMode] = useState<SortMode>("level");
   const [keyword, setKeyword] = useState("");
   const [aiQuery, setAiQuery] = useState("");
@@ -1012,6 +1046,32 @@ export function App() {
 
   const friendNames = useMemo(() => [...new Set(friendShops.map((s) => s.ownerName).filter((n): n is string => n !== null))], [friendShops]);
 
+  // Area select options: the prefectures actually present among the
+  // shops in the current registrant scope (own shops plus the
+  // followed friends the registrant filter targets), in standard
+  // prefecture order. Shops whose address yields no prefecture are
+  // not an option — they only appear under すべて.
+  const areaOptions = useMemo(() => {
+    let pool = allShops;
+    if (ownerFilter === "self") pool = pool.filter((s) => s.ownerName === null);
+    else if (ownerFilter !== "all") pool = pool.filter((s) => s.ownerName === ownerFilter);
+    const present = new Set<string>();
+    for (const s of pool) {
+      const p = prefectureOf(s.address);
+      if (p) present.add(p);
+    }
+    return PREFECTURES.filter((p) => present.has(p));
+  }, [allShops, ownerFilter]);
+
+  // If the selected prefecture leaves the option pool (e.g. the
+  // registrant filter changed), fall back to すべて instead of
+  // filtering the list down to nothing behind a stale selection.
+  useEffect(() => {
+    if (areaFilter !== "all" && !areaOptions.includes(areaFilter as (typeof PREFECTURES)[number])) {
+      setAreaFilter("all");
+    }
+  }, [areaFilter, areaOptions]);
+
   const visibleShops = useMemo(() => {
     let list = allShops;
     if (aiResult) {
@@ -1036,7 +1096,15 @@ export function App() {
   // the records that pass the filter; the underlying Firestore
   // documents are never merged or rewritten.
   const visibleGroups = useMemo(() => {
-    const groups = groupShops(visibleShops);
+    let groups = groupShops(visibleShops);
+    // Area filter runs on groups, not records: a group is shown when
+    // any of its records sits in the selected prefecture, and the
+    // group keeps every record (each person's memo/status stays
+    // visible, as in the unfiltered view). Shops with no resolvable
+    // prefecture only pass under すべて.
+    if (!aiResult && areaFilter !== "all") {
+      groups = groups.filter((g) => g.shops.some((s) => prefectureOf(s.address) === areaFilter));
+    }
     if (aiResult) {
       const order = [...aiResult.comments.keys()];
       const rank = (g: ShopGroup) => Math.min(...g.shops.map((s) => {
@@ -1052,7 +1120,7 @@ export function App() {
       return [...groups].sort((a, b) => a.representative.name.localeCompare(b.representative.name, "ja"));
     }
     return groups;
-  }, [visibleShops, aiResult, sortMode]);
+  }, [visibleShops, aiResult, sortMode, areaFilter]);
 
   const allGroups = useMemo(() => groupShops(allShops), [allShops]);
 
@@ -1060,7 +1128,7 @@ export function App() {
   // staged list rendering from the first page.
   useEffect(() => {
     setListShown(LIST_PAGE_SIZE);
-  }, [keyword, ownerFilter, statusFilter, sortMode, aiResult]);
+  }, [keyword, ownerFilter, statusFilter, sortMode, aiResult, areaFilter]);
 
   // Append the next page of groups when the list's end approaches the
   // viewport. The sentinel only exists while more groups remain, and
@@ -1205,6 +1273,10 @@ export function App() {
                   <option value="all">すべて</option>
                   <option value="visited">行った</option>
                   <option value="want">行きたい</option>
+                </select>
+                <select aria-label="エリア（都道府県）で絞り込み" value={areaFilter} onChange={(e) => setAreaFilter(e.target.value)} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm">
+                  <option value="all">すべてのエリア</option>
+                  {areaOptions.map((p) => <option key={p} value={p}>{p}</option>)}
                 </select>
                 <select aria-label="並び替え" value={sortMode} onChange={(e) => setSortMode(e.target.value as SortMode)} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm">
                   <option value="new">新しい順</option>
