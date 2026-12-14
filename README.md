@@ -71,7 +71,6 @@ Muse スペース「飲食店記録」の配布用リポジトリです。アプ
 | `server/tsconfig.json` | サーバー用TS設定 |
 | `drizzle/` | スペース内DBのマイグレーションSQLとメタ情報 |
 | `space.json` | スペースの定義 |
-| `DATA-PLAN.md` | データ設計メモ |
 | `CHANGELOG.md` | 版ごとの変更内容（見張りの事後報告の元データ） |
 | `tsconfig.base.json` / `bunfig.toml` | 共通設定 |
 | `package.json` | 依存定義 |
