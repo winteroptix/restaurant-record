@@ -672,7 +672,7 @@ function ShopAddForm({ onDone, aiRequest }: { onSave?: (data: ShopSaveData) => P
           id="shop-reg-name"
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="例: 維新商店"
+          placeholder="例: さくら食堂"
           className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-base"
         />
         {nameError && <p role="alert" className="mt-1 text-sm text-[var(--accent)]">{nameError}</p>}
@@ -684,7 +684,7 @@ function ShopAddForm({ onDone, aiRequest }: { onSave?: (data: ShopSaveData) => P
           id="shop-reg-area"
           value={areaHint}
           onChange={(e) => setAreaHint(e.target.value)}
-          placeholder="例: 横浜市中区本町、桜木町の近く"
+          placeholder="例: 新宿駅西口の近く"
           className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
         />
         <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
@@ -1188,7 +1188,7 @@ export function ShopDetail({ shop, isOwn, persist, onClose, embedded }: { shop: 
                 value={area}
                 onChange={(e) => setArea(e.target.value)}
                 aria-label="エリアの手がかり"
-                placeholder="エリアの手がかり（例: 横浜市 鷺沼）"
+                placeholder="エリアの手がかり（例: 新宿駅周辺）"
                 className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
               />
               <button

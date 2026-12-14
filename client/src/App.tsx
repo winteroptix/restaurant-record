@@ -179,7 +179,7 @@ function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string) 
             id="onboarding-name"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="例: かず"
+            placeholder="例: たろう"
             autoFocus
             className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5"
           />

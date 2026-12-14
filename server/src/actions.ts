@@ -605,9 +605,9 @@ async function overpassNearby(lat: number, lng: number, radiusM: number, categor
 
 /**
  * Query variants for a free-text area name. People naturally type
- * things like 「越後湯沢周辺」, but Nominatim has no place literally
- * named that and returns zero results (verified live: 「越後湯沢周辺」
- * → none, 「越後湯沢」 → the station). So try, in order: the raw text,
+ * things like 「新宿駅周辺」, but Nominatim has no place literally
+ * named that and returns zero results (verified live: 「新宿駅周辺」
+ * → none, 「新宿駅」 → the station). So try, in order: the raw text,
  * the text with generic "around here" suffixes (周辺・付近・近辺・
  * あたり・界隈・エリア…) stripped repeatedly, and the station form
  * (〜駅) of the stripped text, since many area names are station
