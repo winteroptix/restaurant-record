@@ -299,7 +299,11 @@ export function App() {
     // My shop registration requests — the only way shops are added.
     // The collection is shared, so filter to my own here. When a
     // request flips to done, the shop itself arrives via
-    // users/{me}/shops above.
+    // users/{me}/shops above. Finished (done) requests are history
+    // the user no longer needs: they are deleted on sight
+    // (best-effort) and never shown, so the request bar only lists
+    // requests that still need the user's attention (pending,
+    // ambiguous, not_found, error).
     setLoadStage(3);
     try {
       const docs = await fsList("ai_requests");
@@ -344,7 +348,12 @@ export function App() {
           createdAt: str(d.data.createdAt) ?? new Date(0).toISOString(),
         }));
       mine.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      setAiRequests(mine);
+      for (const r of mine) {
+        if (r.state === "done") {
+          try { await fsDeleteDoc(`ai_requests/${r.id}`); } catch { /* cleanup is best-effort */ }
+        }
+      }
+      setAiRequests(mine.filter((r) => r.state !== "done"));
     } catch { /* ai_requests not readable yet (rules): the form reports write errors itself */ }
 
     // Finished pickup boards: picks/{pickId} written by the chat-side
@@ -807,13 +816,11 @@ export function App() {
             {aiRequests.length > 0 && (() => {
               const pendingCount = aiRequests.filter((r) => r.state !== "done" && r.state !== "not_found" && r.state !== "ambiguous" && r.state !== "error").length;
               const ambiguousCount = aiRequests.filter((r) => r.state === "ambiguous").length;
-              const doneCount = aiRequests.filter((r) => r.state === "done").length;
               const needsAttention = pendingCount > 0 || ambiguousCount > 0;
               const summaryParts: string[] = [];
               if (pendingCount > 0) summaryParts.push(`処理待ち${pendingCount}件`);
               if (ambiguousCount > 0) summaryParts.push(`確認が必要${ambiguousCount}件`);
-              if (doneCount > 0) summaryParts.push(`完了${doneCount}件`);
-              const otherCount = aiRequests.length - pendingCount - ambiguousCount - doneCount;
+              const otherCount = aiRequests.length - pendingCount - ambiguousCount;
               if (otherCount > 0) summaryParts.push(`その他${otherCount}件`);
               if (summaryParts.length === 0) summaryParts.push(`${aiRequests.length}件`);
               return (
