@@ -67,6 +67,7 @@ export interface Identity { userId: string; displayName: string }
 
 const IDENTITY_KEY = "rr_identity_v2";
 const FOLLOWS_KEY = "rr_follows_v2";
+const FOLLOWS_PENDING_KEY = "rr_follows_pending_v1";
 const LOCAL_PICKS_KEY = "rr_local_picks_v1";
 
 export function loadIdentity(): Identity | null {
@@ -92,12 +93,101 @@ export function loadFollows(): Follow[] {
     const raw = localStorage.getItem(FOLLOWS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as Follow[];
-    return Array.isArray(parsed) ? parsed.filter((f) => f && typeof f.userId === "string" && typeof f.name === "string") : [];
+    if (!Array.isArray(parsed)) return [];
+    const out: Follow[] = [];
+    for (const f of parsed) {
+      if (!f || typeof f.userId !== "string" || !f.userId || typeof f.name !== "string" || !f.name) continue;
+      const code = typeof f.code === "string" && f.code ? f.code : encodeFollowCode(f.name, f.userId);
+      out.push({ name: f.name, userId: f.userId, code });
+    }
+    return out;
   } catch { return []; }
 }
 
 export function saveFollows(follows: Follow[]): void {
-  localStorage.setItem(FOLLOWS_KEY, JSON.stringify(follows));
+  try { localStorage.setItem(FOLLOWS_KEY, JSON.stringify(follows)); } catch { /* cache only */ }
+}
+
+// Pending (not-yet-synced) follow list: when a follow register/remove
+// updates localStorage but the profile save fails, the new list is
+// also kept here. Without it, the next launch would treat the
+// server's older list as authoritative and overwrite the local
+// change before it could ever be retried. On the next launch a
+// pending list wins over the server list: it is re-saved to the
+// profile first, and only a successful save clears the marker.
+export function loadPendingFollows(): Follow[] | null {
+  try {
+    const raw = localStorage.getItem(FOLLOWS_PENDING_KEY);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw) as Follow[];
+    if (!Array.isArray(parsed)) return null;
+    const out: Follow[] = [];
+    for (const f of parsed) {
+      if (!f || typeof f.userId !== "string" || !f.userId || typeof f.name !== "string" || !f.name) continue;
+      const code = typeof f.code === "string" && f.code ? f.code : encodeFollowCode(f.name, f.userId);
+      out.push({ name: f.name, userId: f.userId, code });
+    }
+    return out;
+  } catch { return null; }
+}
+
+export function savePendingFollows(follows: Follow[] | null): void {
+  try {
+    if (follows === null) localStorage.removeItem(FOLLOWS_PENDING_KEY);
+    else localStorage.setItem(FOLLOWS_PENDING_KEY, JSON.stringify(follows));
+  } catch { /* best effort: the plain local cache still holds the list */ }
+}
+
+// ---------- follows on the server (profile document) ----------
+// The authoritative follow list lives in the user's own profile
+// document (profiles/{userId}) as a `follows` field: an array of
+// {name, userId, code}. localStorage above is only an offline cache
+// of the same list. Reading/writing goes through the same fs*
+// helpers (and therefore the same server proxy) as every other
+// profile field, so fsSetDoc's read-merge keeps displayName and the
+// other profile fields untouched when only follows change, and vice
+// versa.
+
+/** Parse the `follows` field of a profile document. Returns null
+ * when the document is missing or has no follows field at all (the
+ * pre-server-storage state that triggers the one-time migration);
+ * an array — possibly empty — when the server holds a list. */
+export function parseProfileFollows(doc: Record<string, Plain> | null): Follow[] | null {
+  if (!doc) return null;
+  if (!("follows" in doc)) return null;
+  const raw = doc.follows;
+  if (!Array.isArray(raw)) return null;
+  const out: Follow[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as { [k: string]: Plain };
+    const name = typeof rec.name === "string" ? rec.name : "";
+    const userId = typeof rec.userId === "string" ? rec.userId : "";
+    if (!name || !userId) continue;
+    const code = typeof rec.code === "string" && rec.code ? rec.code : encodeFollowCode(name, userId);
+    out.push({ name, userId, code });
+  }
+  return out;
+}
+
+export function followsToPlain(follows: Follow[]): Plain {
+  return follows.map((f) => ({ name: f.name, userId: f.userId, code: f.code }));
+}
+
+/** The server's follow list for this user, or null when the profile
+ * has no follows field yet. Throws when the profile cannot be read
+ * at all — callers fall back to the local cache in that case. */
+export async function fetchFollowsFromProfile(userId: string): Promise<Follow[] | null> {
+  const doc = await fsGetDoc(`profiles/${userId}`);
+  return parseProfileFollows(doc);
+}
+
+/** Save the follow list into the profile document. fsSetDoc merges
+ * with the stored document, so displayName etc. are preserved. The
+ * write also bumps the profile scope's update stamp, which is what
+ * makes the next launch's stamp check refetch friends' shops. */
+export async function saveFollowsToProfile(userId: string, follows: Follow[]): Promise<void> {
+  await fsSetDoc(`profiles/${userId}`, { follows: followsToPlain(follows) });
 }
 
 // Follow code v3: base64url(JSON {v:3, name, userId}) — the code names
@@ -136,8 +226,11 @@ export function decodeFollowCode(code: string): { name: string; userId: string }
 // the current stamps still match on every scope, the launch skips
 // the data load entirely. The cache is bound to one userId: a cache
 // written for a different ID is discarded on read, never shown.
-// Identity and follows already live in localStorage (above) and are
-// not duplicated here.
+// Identity lives in localStorage (above) as a cache of the space's
+// owner record; follows live on the server in the profile document
+// with localStorage as their offline cache. Neither is duplicated
+// here — only the follow userIds at load time are stored alongside
+// the stamps for the startup validation.
 
 export interface ShopsCache {
   userId: string;

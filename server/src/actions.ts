@@ -652,16 +652,16 @@ async function geocodeArea(area: string): Promise<{ lat: number; lng: number } |
   return null;
 }
 
-// ---------- record API proxy ----------
+// ---------- record API proxy (the only data path for the client) ----------
 //
-// All client data access goes through these actions: the space server
-// performs the API calls (attaching the shared API key server-side)
-// and returns the documents, so the client never holds the key. The
-// key below is the app's shared API key and lives only here, on the
-// server side.
+// All of the client's data access goes through these actions: the
+// space server performs every record API call (attaching the shared
+// API key server-side) and returns the documents. The client never
+// talks to the record API directly and never holds the API key; the
+// key below exists only on the server.
 
 const RECORD_API_BASE = "https://restaurant-record-api.kazoo1080.workers.dev/v1";
-const RECORD_API_KEY = "__SHARED_API_KEY__";
+const RECORD_API_KEY = "94MWmma8fI3WJftimQnTqfg2QC2Ur12WP4lPueDeTgAVPVDP";
 
 type FsPlain = string | number | boolean | null | FsPlain[] | { [k: string]: FsPlain };
 
@@ -1370,16 +1370,18 @@ export const Actions = {
     },
   }),
 
-  // ----- record API proxy actions -----
-  // All client data access goes through these actions.
-  // Each mirrors one client-side fs* helper in client/src/firebase.ts.
+  // ----- record API proxy actions (the client's only data path) -----
+  // Every client data access goes through these actions: the server
+  // performs the record API calls and attaches the shared API key
+  // server-side; the client never holds the key. Each mirrors one
+  // client-side fs* helper in client/src/firebase.ts.
 
   // API-level failures are returned in-band as `error` instead of
   // thrown: the client re-throws them locally with the same message,
   // and the action itself stays a successful call rather than an
   // HTTP 500.
   fsProxyGetDoc: defineAction({
-    description: "サーバー経由でデータAPIのドキュメントを1件取得します。",
+    description: "サーバー経由でデータAPIのドキュメントを1件取得します。クライアントのデータアクセスはすべてこのアクション経由で行われ、APIキーはサーバー側でのみ付与されます（クライアントはキーを持ちません）。",
     request: z.object({ path: z.string().trim().min(1).max(500) }),
     response: z.object({ data: fsDataSchema.nullable(), error: z.string().nullable() }),
     handler: async (_ctx, args): Promise<{ data: FsData | null; error: string | null }> => {
@@ -1393,7 +1395,7 @@ export const Actions = {
   }),
 
   fsProxyList: defineAction({
-    description: "サーバー経由でデータAPIのコレクションを一覧取得します。",
+    description: "サーバー経由でデータAPIのコレクションを一覧取得します。クライアントのデータアクセスはすべてこのアクション経由で行われ、APIキーはサーバー側でのみ付与されます（クライアントはキーを持ちません）。",
     request: z.object({ path: z.string().trim().min(1).max(500) }),
     response: z.object({ docs: z.array(z.object({ id: z.string(), data: fsDataSchema })), error: z.string().nullable() }),
     handler: async (_ctx, args): Promise<{ docs: { id: string; data: FsData }[]; error: string | null }> => {
@@ -1407,7 +1409,7 @@ export const Actions = {
   }),
 
   fsProxySetDoc: defineAction({
-    description: "サーバー経由でデータAPIのドキュメントを作成または部分更新します。",
+    description: "サーバー経由でデータAPIのドキュメントを作成または部分更新します。クライアントのデータアクセスはすべてこのアクション経由で行われ、APIキーはサーバー側でのみ付与されます（クライアントはキーを持ちません）。",
     request: z.object({ path: z.string().trim().min(1).max(500), data: fsDataSchema }),
     response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
     handler: async (_ctx, args): Promise<{ ok: boolean; error: string | null }> => {
@@ -1431,7 +1433,7 @@ export const Actions = {
   }),
 
   fsProxyAddDoc: defineAction({
-    description: "サーバー経由でデータAPIのコレクションにドキュメントを追加します。",
+    description: "サーバー経由でデータAPIのコレクションにドキュメントを追加します。クライアントのデータアクセスはすべてこのアクション経由で行われ、APIキーはサーバー側でのみ付与されます（クライアントはキーを持ちません）。",
     request: z.object({
       collectionPath: z.string().trim().min(1).max(500),
       data: fsDataSchema,
@@ -1451,7 +1453,7 @@ export const Actions = {
   }),
 
   fsProxyDeleteDoc: defineAction({
-    description: "サーバー経由でデータAPIのドキュメントを削除します。",
+    description: "サーバー経由でデータAPIのドキュメントを削除します。クライアントのデータアクセスはすべてこのアクション経由で行われ、APIキーはサーバー側でのみ付与されます（クライアントはキーを持ちません）。",
     request: z.object({ path: z.string().trim().min(1).max(500) }),
     response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
     handler: async (_ctx, args): Promise<{ ok: boolean; error: string | null }> => {

@@ -9,8 +9,8 @@ import { AiRequestList, GroupedShopCard, SectionTitle, Sheet, ShopForm, ShopGrou
 import { groupShops, type ShopGroup } from "./shopGroups";
 import { FollowPanel, MapPanel, NearbyPanel, PicksPanel, SettingsPanel, type ImportItem, type PickBoard, type PickItem } from "./panels";
 import {
-clearShopsCache, decodeFollowCode, fetchStamps, fsAddDoc, fsDeleteDoc, fsGetDoc, fsList, fsSetDoc, loadFollows, loadIdentity, loadShopsCache,
-newId, saveFollows, saveIdentity, saveShopsCache, type Follow, type Identity, type Plain,
+clearShopsCache, decodeFollowCode, fetchFollowsFromProfile, fetchStamps, fsAddDoc, fsDeleteDoc, fsGetDoc, fsList, fsSetDoc, loadFollows, loadIdentity, loadPendingFollows, loadShopsCache,
+newId, saveFollows, saveFollowsToProfile, saveIdentity, savePendingFollows, saveShopsCache, type Follow, type Identity, type Plain,
 } from "./firebase";
 import type { AiShopRequest, FShop, PickRequest, PlaceCandidate } from "./shopTypes";
 import { IconChevronDown, IconChevronUp, IconCompass, IconList, IconMap, IconPlus, IconSearch, IconSettings, IconSparkle, IconUsers } from "./icons";
@@ -398,7 +398,7 @@ export function App() {
   // into a full load.
   const stampGateRef = useRef<{
     userId: string;
-    promise: Promise<{ validated: boolean; startStamps: Record<string, string> | null | undefined }>;
+    promise: Promise<{ validated: boolean; startStamps: Record<string, string> | null | undefined; follows: Follow[] }>;
   } | null>(null);
   const cacheValidatedForRef = useRef<string | null>(null);
   // Which userId the shops currently in state belong to. When the
@@ -735,41 +735,94 @@ export function App() {
       // the boot restore re-running this effect must not undo that.
       setLoaded(true);
     } else {
-      // Once per identity per launch: when a cache with stamps
-      // exists for exactly the current follow set, read the current
-      // stamps (one call). If every scope matches the stamps stored
-      // with the cache, nothing has been written since — skip the
-      // data load entirely and keep showing the cache. Any mismatch,
-      // a missing scope, a changed follow set, or a failed stamps
-      // read falls through to the full parallel load, which stores
-      // these start-of-load stamps with the new cache. The check is
-      // kept as a shared promise per identity so an effect re-run
-      // (the boot restore re-sets the identity) awaits the same
-      // check instead of restarting or cancelling it.
+      // Once per identity per launch, as one shared promise: first
+      // reconcile the follow list with the server (see inside), then
+      // the stamp check — when a cache with stamps exists for exactly
+      // the reconciled follow set, read the current stamps (one
+      // call). If every scope matches the stamps stored with the
+      // cache, nothing has been written since — skip the data load
+      // entirely and keep showing the cache. Any mismatch, a missing
+      // scope, a changed follow set, or a failed stamps read falls
+      // through to the full parallel load, which stores these
+      // start-of-load stamps with the new cache. Keeping it as a
+      // shared promise per identity means an effect re-run (the boot
+      // restore re-sets the identity) awaits the same check instead
+      // of restarting or cancelling it. Because follows are saved
+      // into the profile document, a follow change on any device
+      // bumps the profile stamp, so this check refetches friends'
+      // shops on the next launch instead of trusting the cache.
       if (!stampGateRef.current || stampGateRef.current.userId !== identity.userId) {
         const me = identity;
-        const flNow = followsRef.current;
-        const promise = (async (): Promise<{ validated: boolean; startStamps: Record<string, string> | null | undefined }> => {
+        const promise = (async (): Promise<{ validated: boolean; startStamps: Record<string, string> | null | undefined; follows: Follow[] }> => {
+          // Follows live on the server (profile document); the
+          // localStorage list this device started with is only a
+          // cache. Reconcile before anything else in this launch,
+          // in this order:
+          // 1. A pending list (a register/remove whose profile save
+          //    failed on a previous launch) wins over the server:
+          //    it is re-saved to the profile first, and only a
+          //    successful save clears the pending marker. If the
+          //    re-save fails again, this launch still runs on the
+          //    pending list — the server's older list must never
+          //    overwrite it.
+          // 2. Otherwise a server list is authoritative and is
+          //    synced back into localStorage + state.
+          // 3. No server list with a local-only list is the
+          //    one-time migration — the local list is saved to the
+          //    profile first and then used; a failed migration
+          //    save marks the list pending so the next launch
+          //    retries it via step 1.
+          // A failed profile read still runs this launch on the
+          // local (or pending) list.
+          let synced: Follow[] = followsRef.current;
+          const pending = loadPendingFollows();
+          if (pending !== null) {
+            synced = pending;
+            saveFollows(pending);
+            followsRef.current = pending;
+            setFollows(pending);
+            try {
+              await saveFollowsToProfile(me.userId, pending);
+              savePendingFollows(null);
+            } catch { /* still pending: retried on the next launch; this launch uses the pending list */ }
+          } else {
+            try {
+              const serverFollows = await fetchFollowsFromProfile(me.userId);
+              if (serverFollows !== null) {
+                synced = serverFollows;
+                if (JSON.stringify(serverFollows) !== JSON.stringify(followsRef.current)) {
+                  saveFollows(serverFollows);
+                  followsRef.current = serverFollows;
+                  setFollows(serverFollows);
+                } else {
+                  followsRef.current = serverFollows;
+                }
+              } else if (followsRef.current.length > 0) {
+                try { await saveFollowsToProfile(me.userId, followsRef.current); } catch { savePendingFollows(followsRef.current); }
+                synced = followsRef.current;
+              }
+            } catch { /* profile unreadable: keep the local cache for this launch */ }
+          }
           const cache = loadShopsCache(me.userId);
-          if (cache?.stamps && cache.followUserIds && sameIdSet(cache.followUserIds, flNow.map((f) => f.userId))) {
-            const scopes = stampScopes(me, flNow);
+          if (cache?.stamps && cache.followUserIds && sameIdSet(cache.followUserIds, synced.map((f) => f.userId))) {
+            const scopes = stampScopes(me, synced);
             const stamps = await fetchStamps(scopes);
             if (stamps && scopes.every((s) => typeof stamps[s] === "string" && stamps[s] === cache.stamps?.[s])) {
-              return { validated: true, startStamps: undefined };
+              return { validated: true, startStamps: undefined, follows: synced };
             }
-            return { validated: false, startStamps: stamps };
+            return { validated: false, startStamps: stamps, follows: synced };
           }
-          return { validated: false, startStamps: undefined };
+          return { validated: false, startStamps: undefined, follows: synced };
         })();
         stampGateRef.current = { userId: identity.userId, promise };
       }
-      void stampGateRef.current.promise.then(({ validated, startStamps }) => {
+      void stampGateRef.current.promise.then(({ validated, startStamps, follows: syncedFollows }) => {
         if (cancelled) return;
         if (validated) {
           cacheValidatedForRef.current = identity.userId;
           setLoaded(true);
         } else if (cacheValidatedForRef.current !== identity.userId) {
-          void loadAll(identity, followsRef.current, startStamps);
+          void loadAll(identity, syncedFollows, startStamps);
         }
       });
     }
@@ -970,11 +1023,23 @@ export function App() {
     if (identity && payload.userId === identity.userId) throw new Error("自分のコードはフォロー登録できません。");
     if (followsRef.current.some((f) => f.userId === payload.userId)) throw new Error(`「${payload.name}」さんはすでにフォロー済みです。`);
     const next = [...followsRef.current, { name: payload.name, userId: payload.userId, code }];
+    // localStorage is updated first and unconditionally: it is the
+    // offline cache. If the profile save below fails, the new list
+    // is also marked pending, so the next launch re-saves it before
+    // the server's older list can overwrite it.
     setFollows(next);
+    followsRef.current = next;
     saveFollows(next);
+    if (identity) {
+      try { await saveFollowsToProfile(identity.userId, next); savePendingFollows(null); } catch { savePendingFollows(next); }
+    } else {
+      savePendingFollows(next);
+    }
     // The follow set changed inside the app: the cache (and any
     // stamp validation based on the old set) is discarded and the
-    // normal full load takes over.
+    // normal full load takes over, refetching friends' shops for
+    // the new set. The profile save above also bumped the profile
+    // stamp, so the next launch's stamp check agrees.
     clearShopsCache();
     stampGateRef.current = null;
     cacheValidatedForRef.current = null;
@@ -984,8 +1049,18 @@ export function App() {
 
   const removeFollow = useCallback((userId: string) => {
     const next = followsRef.current.filter((f) => f.userId !== userId);
+    // Same dual save as registering: localStorage first (always),
+    // then the profile document. A failed profile save marks the
+    // new list pending so the next launch re-saves it instead of
+    // letting the server's older list overwrite the removal.
     setFollows(next);
+    followsRef.current = next;
     saveFollows(next);
+    if (identity) {
+      void saveFollowsToProfile(identity.userId, next).then(() => savePendingFollows(null)).catch(() => savePendingFollows(next));
+    } else {
+      savePendingFollows(next);
+    }
     // Same as registering a follow: discard the cache and reload
     // normally with the new follow set.
     clearShopsCache();
