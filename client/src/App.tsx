@@ -356,6 +356,9 @@ function LoadingScreen({ stage }: { stage: number }) {
         <p className="mt-3 text-sm text-[var(--dim)]">
           {pct}% ・ {seconds}秒経過
         </p>
+        {seconds >= 10 && (
+          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">読み込みに時間がかかっています。チャット側で、共有APIへのアクセス承認が待っていないか確認してください。</p>
+        )}
         {seconds >= 15 && (
           <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">通信環境によっては少し時間がかかります。そのままお待ちください。</p>
         )}
