@@ -296,9 +296,9 @@ function remainingLabel(expiresAt: string): string {
 const ms = new Date(expiresAt).getTime() - Date.now();
 if (ms <= 0) return "期限切れ";
 const hours = Math.floor(ms / 3600000);
-if (hours >= 24) return `あと${Math.floor(hours / 24)}日${hours % 24}時間`;
-if (hours >= 1) return `あと${hours}時間${Math.floor((ms % 3600000) / 60000)}分`;
-return `あと${Math.max(1, Math.floor(ms / 60000))}分`;
+if (hours >= 24) return `あと${Math.floor(hours / 24)}日${hours % 24}時間で消えます`;
+if (hours >= 1) return `あと${hours}時間${Math.floor((ms % 3600000) / 60000)}分で消えます`;
+return `あと${Math.max(1, Math.floor(ms / 60000))}分で消えます`;
 }
 
 const PICK_STATE_LABELS: Record<string, string> = {
@@ -435,8 +435,8 @@ return (
 </select>
 </label>
 <label className="flex items-center gap-1.5 text-sm">
-共有期限
-<select aria-label="共有期限" value={ttlHours} onChange={(e) => setTtlHours(Number(e.target.value))} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5">
+保存期限
+<select aria-label="保存期限" value={ttlHours} onChange={(e) => setTtlHours(Number(e.target.value))} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5">
 {TTL_OPTIONS.map((o) => <option key={o.hours} value={o.hours}>{o.label}</option>)}
 </select>
 </label>
@@ -475,7 +475,7 @@ return (
 {r.area}
 <span className="ml-1.5 text-xs font-normal text-[var(--dim)]">{GENRE_LABELS[r.genre]?? r.genre}{r.condition && ` ・ ${r.condition}`}</span>
 </p>
-<p className="mt-0.5 text-xs text-[var(--dim)]">{new Date(r.createdAt).toLocaleString("ja-JP")}に依頼 ・ 共有期限 {r.durationHours}時間 ・ {sharedWithLabel(r.sharedWith, follows)}</p>
+<p className="mt-0.5 text-xs text-[var(--dim)]">{new Date(r.createdAt).toLocaleString("ja-JP")}に依頼 ・ 保存期限 {r.durationHours}時間 ・ {sharedWithLabel(r.sharedWith, follows)}</p>
 {r.state === "pending" && <p className="mt-0.5 text-xs text-[var(--dim)]">AIが作成中です。完成すると下の一覧に出ます。</p>}
 {r.state === "not_found" && (r.resultNote
 ? <p className="mt-0.5 whitespace-pre-wrap text-xs leading-relaxed text-[var(--dim)]">{r.resultNote}</p>
@@ -519,7 +519,7 @@ picks.map((pick) => (
 </div>
 <span className="shrink-0 rounded-full bg-[var(--surface-alt)] px-2 py-0.5 text-xs font-medium">{remainingLabel(pick.expiresAt)}</span>
 </div>
-<p className="mt-1 text-xs text-[var(--dim)]">{new Date(pick.expiresAt).toLocaleString("ja-JP")} まで表示されます。</p>
+<p className="mt-1 text-xs text-[var(--dim)]">{new Date(pick.expiresAt).toLocaleString("ja-JP")} に自動で消えます。</p>
 {pick.ownerId === myUserId && (
 <p className="mt-0.5 text-xs text-[var(--dim)]">{sharedWithLabel(pick.sharedWith, follows)}</p>
 )}
