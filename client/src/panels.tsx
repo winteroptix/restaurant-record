@@ -421,7 +421,7 @@ return (
 <div className="mt-3 space-y-3">
 <div>
 <label htmlFor="pick-area" className="mb-1 block text-sm font-medium">エリア</label>
-<input id="pick-area" value={area} maxLength={100} onChange={(e) => setArea(e.target.value)} placeholder="例: 新宿駅周辺" className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2" />
+<input id="pick-area" value={area} maxLength={100} onChange={(e) => setArea(e.target.value)} placeholder="例: 越後湯沢周辺" className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2" />
 </div>
 <div className="flex flex-wrap gap-3">
 <label className="flex items-center gap-1.5 text-sm">
@@ -742,8 +742,10 @@ onRemove: (userId: string) => void;
 }) {
 const [codeInput, setCodeInput] = useState("");
 const [message, setMessage] = useState("");
+const [copyMessage, setCopyMessage] = useState("");
 const [copied, setCopied] = useState(false);
 const [qrUrl, setQrUrl] = useState<string | null>(null);
+const codeRef = useRef<HTMLParagraphElement>(null);
 const myCode = encodeFollowCode(identity.displayName, identity.userId);
 
 useEffect(() => {
@@ -767,11 +769,52 @@ setMessage(e instanceof Error? e.message: "登録できませんでした。");
 };
 
 const copyCode = async () => {
+const markCopied = () => {
+setCopied(true);
+setCopyMessage("");
+setTimeout(() => setCopied(false), 2000);
+};
+
+// The Clipboard API can be denied inside the space's iframe, so fall
+// back to the legacy textarea copy path before giving up.
 try {
 await navigator.clipboard.writeText(myCode);
-setCopied(true);
-setTimeout(() => setCopied(false), 2000);
-} catch { setMessage("コピーできませんでした。コードを長押しで選択してコピーしてください。");}
+markCopied();
+return;
+} catch { /* fall through to the legacy copy below */ }
+
+const textarea = document.createElement("textarea");
+textarea.value = myCode;
+textarea.readOnly = true;
+textarea.style.position = "fixed";
+textarea.style.left = "-9999px";
+textarea.style.top = "0";
+textarea.style.opacity = "0";
+document.body.appendChild(textarea);
+let legacyCopied = false;
+try {
+textarea.select();
+textarea.setSelectionRange(0, myCode.length);
+legacyCopied = document.execCommand("copy");
+} catch { legacyCopied = false; }
+textarea.remove();
+if (legacyCopied) {
+markCopied();
+return;
+}
+
+// Last resort: leave the visible code selected so the user can copy
+// the selection as-is.
+setCopied(false);
+const codeElement = codeRef.current;
+if (codeElement) {
+const range = document.createRange();
+range.selectNodeContents(codeElement);
+const selection = window.getSelection();
+selection?.removeAllRanges();
+selection?.addRange(range);
+}
+setCopyMessage("コードを選択しました。そのままコピーしてください");
 };
 
 return (
@@ -785,10 +828,11 @@ return (
 <img src={qrUrl} alt="自分のフォローコードのQRコード" className="h-52 w-52 rounded-lg border border-[var(--border)] bg-white p-1" />
 </div>
 )}
-<p className="break-all rounded-lg bg-[var(--surface-alt)] p-2 font-mono text-xs leading-relaxed">{myCode}</p>
+<p ref={codeRef} className="break-all rounded-lg bg-[var(--surface-alt)] p-2 font-mono text-xs leading-relaxed">{myCode}</p>
 <button type="button" onClick={() => void copyCode()} className="inline-flex items-center gap-2 rounded-lg border border-[var(--border)] px-3 py-2 text-sm font-medium">
 <IconCopy size={15} /> {copied? "コピーしました": "コードをコピー"}
 </button>
+{copyMessage && <p role="status" className="text-sm text-[var(--dim)]">{copyMessage}</p>}
 </div>
 </section>
 
@@ -982,7 +1026,7 @@ return (
 id="profile-name"
 value={displayName}
 onChange={(e) => setDisplayName(e.target.value)}
-placeholder="例: たろう"
+placeholder="例: かず"
 maxLength={60}
 className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
 />
