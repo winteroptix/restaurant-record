@@ -23,6 +23,17 @@ for f in shared_key.txt shared_key_prev.txt photo_secret.txt; do
     fi
   done
 done
+for f in "$SECRETS_DIR"/user_keys/*.txt; do
+  [ -f "$f" ] || continue
+  val=$(cat "$f")
+  [ -n "$val" ] || continue
+  for c in $(git rev-list $RANGE); do
+    if git grep -q -F "$val" "$c" -- 2>/dev/null; then
+      echo "BLOCKED: a registered secret value is present in commit $c (source file: user_keys/$(basename "$f")). Scrub and rotate before pushing."
+      fail=1
+    fi
+  done
+done
 if ! git show HEAD:server/src/actions.ts | grep -q "__SHARED_API_KEY__"; then
   echo "BLOCKED: server/src/actions.ts in HEAD does not carry the __SHARED_API_KEY__ placeholder."
   fail=1

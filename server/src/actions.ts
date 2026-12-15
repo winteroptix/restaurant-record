@@ -1490,6 +1490,61 @@ export const Actions = {
     },
   }),
 
+  // ----- first-time registration with a dedicated API key (v1.2.16) -----
+  // A brand-new user's profile is created through POST /v1/register
+  // (authenticated with the space's current RECORD_API_KEY, which in a
+  // freshly distributed space is a registration-only key). The API
+  // creates the profile and returns that user's dedicated key. The
+  // client shows the key to the user, who hands it to their Muse to
+  // replace this space's RECORD_API_KEY; until that replacement (and
+  // rebuild) happens, ordinary data reads with the registration-only
+  // key fail with an auth error, which is how the client knows the
+  // swap has not happened yet. A profile that already exists answers
+  // 409, which the client treats as "already registered" and proceeds
+  // with the normal load — existing users never see this flow.
+  registerProfile: defineAction({
+    description: "新規ユーザーのプロフィールをデータAPIの登録エンドポイントで作成し、その人専用のAPIキーを発行します。すでにプロフィールがある場合は status が exists になり、既存ユーザーは通常の読み込みに進みます。",
+    request: z.object({
+      userId: z.string().trim().min(1).max(200),
+      displayName: z.string().trim().min(1).max(60),
+    }),
+    response: z.object({
+      apiKey: z.string().nullable(),
+      status: z.enum(["created", "exists", "error"]),
+      error: z.string().nullable(),
+    }),
+    handler: async (_ctx, args): Promise<{ apiKey: string | null; status: "created" | "exists" | "error"; error: string | null }> => {
+      if (!/^[A-Za-z0-9_-]+$/.test(args.userId)) {
+        return { apiKey: null, status: "error", error: "ユーザーIDの形式が正しくありません。" };
+      }
+      let res: Response;
+      try {
+        res = await fsServerFetch("register", {
+          method: "POST",
+          body: JSON.stringify({ userId: args.userId, displayName: args.displayName }),
+        });
+      } catch (e) {
+        return { apiKey: null, status: "error", error: e instanceof Error ? e.message : "登録に失敗しました。時間をおいてもう一度お試しください。" };
+      }
+      if (res.status === 409) {
+        return { apiKey: null, status: "exists", error: null };
+      }
+      if (!res.ok) {
+        return { apiKey: null, status: "error", error: await fsServerErrorMessage(res, "登録") };
+      }
+      let apiKey: string | null = null;
+      try {
+        const body = (await res.json()) as { apiKey?: unknown; data?: { apiKey?: unknown } | null; key?: unknown };
+        const candidate = body.apiKey ?? body.data?.apiKey ?? body.key;
+        if (typeof candidate === "string" && candidate) apiKey = candidate;
+      } catch { /* fall through to the missing-key error below */ }
+      if (!apiKey) {
+        return { apiKey: null, status: "error", error: "専用キーが発行されませんでした。時間をおいてもう一度お試しください。" };
+      }
+      return { apiKey, status: "created", error: null };
+    },
+  }),
+
   // ----- host / visitor gating -----
   // The host is the first user who registered in this space. Their
   // profile (record-API userId + display name) is kept in the space DB so

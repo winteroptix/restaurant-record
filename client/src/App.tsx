@@ -9,8 +9,8 @@ import { AiRequestList, GroupedShopCard, SectionTitle, Sheet, ShopForm, ShopGrou
 import { groupShops, type ShopGroup } from "./shopGroups";
 import { FollowPanel, MapPanel, NearbyPanel, PicksPanel, SettingsPanel, type ImportItem, type PickBoard, type PickItem } from "./panels";
 import {
-clearShopsCache, decodeFollowCode, fetchFollowsFromProfile, fetchStamps, fsAddDoc, fsDeleteDoc, fsGetDoc, fsList, fsSetDoc, loadFollows, loadIdentity, loadPendingFollows, loadShopsCache,
-newId, saveFollows, saveFollowsToProfile, saveIdentity, savePendingFollows, saveShopsCache, type Follow, type Identity, type Plain,
+clearPendingDedicatedKey, clearShopsCache, decodeFollowCode, fetchFollowsFromProfile, fetchStamps, fsAddDoc, fsDeleteDoc, fsGetDoc, fsList, fsSetDoc, isAuthError, loadFollows, loadIdentity, loadPendingDedicatedKey, loadPendingFollows, loadShopsCache,
+newId, saveFollows, saveFollowsToProfile, saveIdentity, savePendingDedicatedKey, savePendingFollows, saveShopsCache, type Follow, type Identity, type PendingDedicatedKey, type Plain,
 } from "./firebase";
 import type { AiShopRequest, FShop, PickRequest, PlaceCandidate } from "./shopTypes";
 import { IconChevronDown, IconChevronUp, IconCompass, IconList, IconMap, IconPlus, IconSearch, IconSettings, IconSparkle, IconUsers } from "./icons";
@@ -260,7 +260,7 @@ function haversineM(lat1: number, lng1: number, lat2: number, lng2: number): num
   return Math.round(2 * R * Math.asin(Math.sqrt(a)));
 }
 
-function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string) => void }) {
+function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string, issuedKey: string | null) => void }) {
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -282,14 +282,36 @@ function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string) 
       setBusy(false);
       return;
     }
-    let warning = "";
+    // First-time profile registration goes through the record API's
+    // register endpoint (via the registerProfile server action), not
+    // the old direct profile save: the endpoint creates the profile
+    // and issues this user's dedicated API key in one step.
+    let reg: { apiKey: string | null; status: "created" | "exists" | "error"; error: string | null };
     try {
-      await fsSetDoc(`profiles/${identity.userId}`, { displayName: identity.displayName, createdAt: new Date().toISOString() });
+      reg = await api.registerProfile({ userId: identity.userId, displayName: identity.displayName });
     } catch {
-      warning = "プロフィールの保存に失敗しました。この端末には保存したのでそのまま使えます（設定タブで保存し直すと再試行します）。";
+      setError("登録に失敗しました。通信環境を確認して、もう一度お試しください。");
+      setBusy(false);
+      return;
     }
-    saveIdentity(identity);
-    onDone(identity, warning);
+    if (reg.status === "created" && reg.apiKey) {
+      // New registration: keep the issued key on this device and hand
+      // control to the key screen — the app does not open until the
+      // space's key has been replaced with this dedicated key.
+      savePendingDedicatedKey({ userId: identity.userId, apiKey: reg.apiKey });
+      saveIdentity(identity);
+      onDone(identity, "", reg.apiKey);
+      return;
+    }
+    if (reg.status === "exists") {
+      // Already registered (409): no new key is issued. Proceed with
+      // the normal profile load exactly as before.
+      saveIdentity(identity);
+      onDone(identity, "", null);
+      return;
+    }
+    setError(reg.error ?? "登録に失敗しました。時間をおいてもう一度お試しください。");
+    setBusy(false);
   };
 
   return (
@@ -297,7 +319,7 @@ function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string) 
       <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
         <h1 className="font-display text-xl font-semibold">はじめに表示名を登録しましょう</h1>
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-          表示名を登録すると、このスペース専用のあなたのIDが発行され、すぐに使い始められます。IDはスペース側に保存されるので、スマホでもPCでも、このスペースを開けば同じ自分のデータが出ます。店のデータはそのまま保存されるので、待ち時間や承認はありません。この名前は、友達に渡すフォローコードに使われます（あとから「設定」タブで変えられます）。
+          表示名を登録すると、このスペース専用のあなたのIDと、あなた専用のキーが発行されます。IDはスペース側に保存されるので、スマホでもPCでも、このスペースを開けば同じ自分のデータが出ます。この名前は、友達に渡すフォローコードに使われます（あとから「設定」タブで変えられます）。
         </p>
         <div className="mt-4">
           <label htmlFor="onboarding-name" className="mb-1 block text-sm font-medium">表示名</label>
@@ -315,6 +337,108 @@ function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string) 
         <button type="button" disabled={busy} onClick={() => void submit()} className="mt-4 w-full rounded-lg bg-[var(--accent)] px-4 py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50">
           {busy ? "登録中…" : "登録して始める"}
         </button>
+      </div>
+    </div>
+  );
+}
+
+// Blocking screen shown after a first-time registration issued a
+// dedicated key, and again on later launches while the space still
+// cannot read data with its current key (auth error = the swap has
+// not happened yet). The key itself is the one thing the user must
+// carry to their Muse, so it is shown large, selectable, and with
+// a copy button. The confirm button re-probes a data read: success
+// clears the pending key (handled by the caller) and opens the app.
+function DedicatedKeyScreen({ pending, onConfirm, checking, message }: {
+  pending: PendingDedicatedKey;
+  onConfirm: () => void;
+  checking: boolean;
+  message: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [copyMessage, setCopyMessage] = useState("");
+  const keyRef = useRef<HTMLTextAreaElement | null>(null);
+  const copyKey = async () => {
+    const markCopied = () => {
+      setCopied(true);
+      setCopyMessage("");
+      setTimeout(() => setCopied(false), 2000);
+    };
+
+    // The Clipboard API can be denied inside the space's iframe, so fall
+    // back to the legacy textarea copy path before giving up.
+    try {
+      await navigator.clipboard.writeText(pending.apiKey);
+      markCopied();
+      return;
+    } catch { /* fall through to the legacy copy below */ }
+
+    const textarea = document.createElement("textarea");
+    textarea.value = pending.apiKey;
+    textarea.readOnly = true;
+    textarea.style.position = "fixed";
+    textarea.style.left = "-9999px";
+    textarea.style.top = "0";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    let legacyCopied = false;
+    try {
+      textarea.select();
+      textarea.setSelectionRange(0, pending.apiKey.length);
+      legacyCopied = document.execCommand("copy");
+    } catch { legacyCopied = false; }
+    textarea.remove();
+    if (legacyCopied) {
+      markCopied();
+      return;
+    }
+
+    // Last resort: leave the visible key selected so the user can copy
+    // the selection as-is.
+    setCopied(false);
+    const keyElement = keyRef.current;
+    if (keyElement) {
+      keyElement.focus();
+      keyElement.select();
+      keyElement.setSelectionRange(0, pending.apiKey.length);
+    }
+    setCopyMessage("キーを選択しました。そのままコピーしてください");
+  };
+  return (
+    <div className="mx-auto w-full max-w-md px-4 pb-16 pt-10">
+      <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h1 className="font-display text-xl font-semibold">あなた専用のキーが発行されました</h1>
+        <p className="mt-3 text-sm leading-relaxed">
+          このキーを Muse に渡して、スペースのキーをこのキーに差し替えるよう依頼してください。
+        </p>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+          差し替えが終わるまでアプリは使えません。差し替えが終わったら、この画面で「差し替えを確認する」を押すか、アプリを開き直してください。確認できたら通常の画面に進みます。
+        </p>
+        <div className="mt-5">
+          <label htmlFor="dedicated-key" className="mb-1 block text-sm font-medium">あなた専用のキー</label>
+          <textarea
+            id="dedicated-key"
+            ref={keyRef}
+            readOnly
+            value={pending.apiKey}
+            rows={3}
+            onFocus={(e) => e.target.select()}
+            className="w-full break-all rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-3 font-mono text-base leading-relaxed"
+          />
+        </div>
+        <button type="button" onClick={() => void copyKey()} className="mt-3 w-full rounded-lg border border-[var(--accent)] px-4 py-3 font-semibold text-[var(--accent)]">
+          {copied ? "コピーしました" : "キーをコピーする"}
+        </button>
+        {copyMessage && <p role="status" className="mt-2 text-sm text-[var(--dim)]">{copyMessage}</p>}
+        <div className="mt-6 border-t border-[var(--border)] pt-4">
+          <button type="button" disabled={checking} onClick={onConfirm} className="w-full rounded-lg bg-[var(--accent)] px-4 py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50">
+            {checking ? "確認中…" : "差し替えを確認する"}
+          </button>
+          {message && <p role="status" className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{message}</p>}
+        </div>
+        <p className="mt-4 text-xs leading-relaxed text-[var(--dim)]">
+          このキーはあなた専用です。他の人に渡さないでください。この画面は、差し替えが確認できるまで次回起動時にも表示されます。
+        </p>
       </div>
     </div>
   );
@@ -371,6 +495,18 @@ export function App() {
   const [identity, setIdentity] = useState<Identity | null>(() => loadIdentity());
   const [booting, setBooting] = useState(true);
   const [follows, setFollows] = useState<Follow[]>(() => loadFollows());
+  // Dedicated-key gate (v1.2.16): a pending key on this device means a
+  // first-time registration issued a key that still has to replace the
+  // space's key. While it is pending, the key screen blocks the app.
+  // A key issued in this very session never auto-clears (the user must
+  // see it first); on a later launch a successful data read clears
+  // it, an auth error keeps the screen up. Devices with no pending
+  // key — every existing user — skip all of this.
+  const [pendingKey, setPendingKey] = useState<PendingDedicatedKey | null>(() => loadPendingDedicatedKey());
+  const pendingJustIssuedRef = useRef(false);
+  const [keyChecking, setKeyChecking] = useState(false);
+  const [keyMessage, setKeyMessage] = useState("");
+  const keyProbeDoneRef = useRef<string | null>(null);
   // Stale-while-revalidate: when this device holds a shops cache for
   // the locally known identity, the first paint uses it (and counts
   // as loaded, so no full-screen loading screen); loadAll then
@@ -1232,6 +1368,55 @@ export function App() {
   const selectedMapGroup = selectedKey === null ? null
     : allGroups.find((g) => g.key === selectedKey) ?? null;
 
+  // Probe for the dedicated-key gate: one real data read decides
+  // whether the space's key already works. Success means the swap
+  // happened — clear the pending key and open the app. An auth error
+  // means it has not happened yet — keep the key screen. Any other
+  // failure is inconclusive and also keeps the screen (with a note
+  // when the user asked for the check manually).
+  const probeKeySwap = useCallback(async (manual: boolean) => {
+    if (!identity || !pendingKey) return;
+    if (pendingKey.userId !== identity.userId) {
+      clearPendingDedicatedKey();
+      setPendingKey(null);
+      return;
+    }
+    setKeyChecking(true);
+    if (manual) setKeyMessage("");
+    try {
+      await fsGetDoc(`profiles/${identity.userId}`);
+      clearPendingDedicatedKey();
+      setPendingKey(null);
+      setKeyMessage("");
+      pendingJustIssuedRef.current = false;
+      void loadAll(identity, followsRef.current);
+    } catch (e) {
+      if (manual || isAuthError(e)) {
+        setKeyMessage(isAuthError(e)
+          ? "まだ読み込めませんでした。キーの差し替えが終わってから、もう一度確認してください。"
+          : "確認できませんでした。通信環境を確認して、もう一度お試しください。");
+      }
+    } finally {
+      setKeyChecking(false);
+    }
+  }, [identity, pendingKey, loadAll]);
+
+  // On a later launch (not the session that just issued the key),
+  // probe once automatically after boot: if reads already work, the
+  // gate clears itself and the user lands in the normal app.
+  useEffect(() => {
+    if (booting || !identity || !pendingKey) return;
+    if (pendingJustIssuedRef.current) return;
+    if (pendingKey.userId !== identity.userId) {
+      clearPendingDedicatedKey();
+      setPendingKey(null);
+      return;
+    }
+    if (keyProbeDoneRef.current === identity.userId) return;
+    keyProbeDoneRef.current = identity.userId;
+    void probeKeySwap(false);
+  }, [booting, identity, pendingKey, probeKeySwap]);
+
   // While booting, a device that already has an identity and a shops
   // cache goes straight to the cached view (the boot restore and the
   // background refresh catch up behind it); only a cold start with
@@ -1249,7 +1434,32 @@ export function App() {
     return (
       <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
-        <Onboarding onDone={(id, warning) => { setIdentity(id); if (warning) setNotice(warning); }} />
+        <Onboarding onDone={(id, warning, issuedKey) => {
+          if (issuedKey) {
+            // Just issued in this session: show the key screen and do
+            // not let the automatic launch probe clear it before the
+            // user has had the chance to copy the key.
+            pendingJustIssuedRef.current = true;
+            setKeyMessage("");
+            setPendingKey({ userId: id.userId, apiKey: issuedKey });
+          }
+          setIdentity(id);
+          if (warning) setNotice(warning);
+        }} />
+      </div>
+    );
+  }
+
+  if (pendingKey && pendingKey.userId === identity.userId) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+        <SafeAreaTopScrim backgroundColor="var(--bg)" />
+        <DedicatedKeyScreen
+          pending={pendingKey}
+          onConfirm={() => void probeKeySwap(true)}
+          checking={keyChecking}
+          message={keyMessage}
+        />
       </div>
     );
   }

@@ -86,6 +86,52 @@ export function saveIdentity(id: Identity): void {
   localStorage.setItem(IDENTITY_KEY, JSON.stringify(id));
 }
 
+// ---------- pending dedicated API key (v1.2.16) ----------
+// When a brand-new user registers, the record API issues a dedicated
+// key for them. The app cannot use that key itself (the key lives in
+// the space's server code), so the issued key is kept here on the
+// device and shown on a blocking screen until the user hands it to
+// their Muse and the space's key is replaced. On a later launch the
+// presence of a pending key means "check whether data reads work
+// now": a successful read means the replacement happened and the
+// pending key is cleared; an auth error means it has not, and the
+// key screen is shown again. Existing users (registered before this
+// flow existed) never have a pending key, so their launches are
+// completely unaffected.
+
+export interface PendingDedicatedKey { userId: string; apiKey: string }
+
+const PENDING_DEDICATED_KEY = "rr_pending_dedicated_key_v1";
+
+export function loadPendingDedicatedKey(): PendingDedicatedKey | null {
+  try {
+    const raw = localStorage.getItem(PENDING_DEDICATED_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingDedicatedKey>;
+    if (typeof parsed.userId === "string" && parsed.userId && typeof parsed.apiKey === "string" && parsed.apiKey) {
+      return { userId: parsed.userId, apiKey: parsed.apiKey };
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+export function savePendingDedicatedKey(pending: PendingDedicatedKey): void {
+  try { localStorage.setItem(PENDING_DEDICATED_KEY, JSON.stringify(pending)); } catch { /* best effort */ }
+}
+
+export function clearPendingDedicatedKey(): void {
+  try { localStorage.removeItem(PENDING_DEDICATED_KEY); } catch { /* ignore */ }
+}
+
+/** True when an error from a data read looks like an authentication
+ * failure (the API refused the space's current key), as opposed to a
+ * network or other failure. The server proxy words 401/403 failures
+ * with 権限で拒否 in the message. */
+export function isAuthError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e ?? "");
+  return /権限で拒否|unauthorized|forbidden|\b401\b|\b403\b/i.test(msg);
+}
+
 export interface Follow { name: string; userId: string; code: string }
 
 export function loadFollows(): Follow[] {
