@@ -345,9 +345,11 @@ function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string, 
 // Blocking screen shown after a first-time registration issued a
 // dedicated key, and again on later launches while the space still
 // cannot read data with its current key (auth error = the swap has
-// not happened yet). The key itself is the one thing the user must
-// carry to their Muse, so it is shown large, selectable, and with
-// a copy button. The confirm button re-probes a data read: success
+// not happened yet). The user carries a ready-to-send message (the
+// key embedded in a full instruction sentence) to their Muse, so
+// the message is shown selectable with a copy button that copies the
+// whole message; the key itself also stays shown large and
+// selectable. The confirm button re-probes a data read: success
 // clears the pending key (handled by the caller) and opens the app.
 function DedicatedKeyScreen({ pending, onConfirm, checking, message }: {
   pending: PendingDedicatedKey;
@@ -358,6 +360,8 @@ function DedicatedKeyScreen({ pending, onConfirm, checking, message }: {
   const [copied, setCopied] = useState(false);
   const [copyMessage, setCopyMessage] = useState("");
   const keyRef = useRef<HTMLTextAreaElement | null>(null);
+  const messageRef = useRef<HTMLTextAreaElement | null>(null);
+  const messageToSend = `飲食店記録スペースのキーを差し替えてください。RECORD_API_KEY を次のキーに差し替えて再構築してください。\n${pending.apiKey}`;
   const copyKey = async () => {
     const markCopied = () => {
       setCopied(true);
@@ -368,13 +372,13 @@ function DedicatedKeyScreen({ pending, onConfirm, checking, message }: {
     // The Clipboard API can be denied inside the space's iframe, so fall
     // back to the legacy textarea copy path before giving up.
     try {
-      await navigator.clipboard.writeText(pending.apiKey);
+      await navigator.clipboard.writeText(messageToSend);
       markCopied();
       return;
     } catch { /* fall through to the legacy copy below */ }
 
     const textarea = document.createElement("textarea");
-    textarea.value = pending.apiKey;
+    textarea.value = messageToSend;
     textarea.readOnly = true;
     textarea.style.position = "fixed";
     textarea.style.left = "-9999px";
@@ -384,7 +388,7 @@ function DedicatedKeyScreen({ pending, onConfirm, checking, message }: {
     let legacyCopied = false;
     try {
       textarea.select();
-      textarea.setSelectionRange(0, pending.apiKey.length);
+      textarea.setSelectionRange(0, messageToSend.length);
       legacyCopied = document.execCommand("copy");
     } catch { legacyCopied = false; }
     textarea.remove();
@@ -393,27 +397,40 @@ function DedicatedKeyScreen({ pending, onConfirm, checking, message }: {
       return;
     }
 
-    // Last resort: leave the visible key selected so the user can copy
+    // Last resort: leave the visible message selected so the user can copy
     // the selection as-is.
     setCopied(false);
-    const keyElement = keyRef.current;
-    if (keyElement) {
-      keyElement.focus();
-      keyElement.select();
-      keyElement.setSelectionRange(0, pending.apiKey.length);
+    const messageElement = messageRef.current;
+    if (messageElement) {
+      messageElement.focus();
+      messageElement.select();
+      messageElement.setSelectionRange(0, messageToSend.length);
     }
-    setCopyMessage("キーを選択しました。そのままコピーしてください");
+    setCopyMessage("文章を選択しました。そのままコピーしてください");
   };
   return (
     <div className="mx-auto w-full max-w-md px-4 pb-16 pt-10">
       <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
         <h1 className="font-display text-xl font-semibold">あなた専用のキーが発行されました</h1>
         <p className="mt-3 text-sm leading-relaxed">
-          このキーを Muse に渡して、スペースのキーをこのキーに差し替えるよう依頼してください。
+          下の文章を Muse にこのまま送ってください。キーだけでは伝わらないので、文章ごと送るのが確実です。
         </p>
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
           差し替えが終わるまでアプリは使えません。差し替えが終わったら、この画面で「差し替えを確認する」を押すか、アプリを開き直してください。確認できたら通常の画面に進みます。
         </p>
+        <div className="mt-5">
+          <label htmlFor="dedicated-key-message" className="mb-1 block text-sm font-medium">Muse に送る文章</label>
+          <p className="mb-2 text-sm text-[var(--dim)]">Muse にこのまま送ってください</p>
+          <textarea
+            id="dedicated-key-message"
+            ref={messageRef}
+            readOnly
+            value={messageToSend}
+            rows={6}
+            onFocus={(e) => e.target.select()}
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-3 text-sm leading-relaxed"
+          />
+        </div>
         <div className="mt-5">
           <label htmlFor="dedicated-key" className="mb-1 block text-sm font-medium">あなた専用のキー</label>
           <textarea
@@ -427,7 +444,7 @@ function DedicatedKeyScreen({ pending, onConfirm, checking, message }: {
           />
         </div>
         <button type="button" onClick={() => void copyKey()} className="mt-3 w-full rounded-lg border border-[var(--accent)] px-4 py-3 font-semibold text-[var(--accent)]">
-          {copied ? "コピーしました" : "キーをコピーする"}
+          {copied ? "コピーしました" : "文章をコピーする"}
         </button>
         {copyMessage && <p role="status" className="mt-2 text-sm text-[var(--dim)]">{copyMessage}</p>}
         <div className="mt-6 border-t border-[var(--border)] pt-4">
