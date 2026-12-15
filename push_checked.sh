@@ -8,6 +8,7 @@
 set -u
 cd "$(dirname "$0")"
 SECRETS_DIR="$HOME/workspace/restaurant-record-d1-migration/worker"
+export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
 git fetch -q origin main || { echo "fetch failed; aborting"; exit 1; }
 RANGE="origin/main..HEAD"
 fail=0
@@ -28,4 +29,4 @@ if ! git show HEAD:server/src/actions.ts | grep -q "__SHARED_API_KEY__"; then
 fi
 [ "$fail" = "1" ] && exit 1
 echo "secret scan clean; pushing"
-GIT_SSH_COMMAND="ssh -i $HOME/.ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts" git push origin main
+git push origin main
