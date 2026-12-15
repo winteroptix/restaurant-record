@@ -661,7 +661,7 @@ async function geocodeArea(area: string): Promise<{ lat: number; lng: number } |
 // key below exists only on the server.
 
 const RECORD_API_BASE = "https://restaurant-record-api.kazoo1080.workers.dev/v1";
-const RECORD_API_KEY = "94MWmma8fI3WJftimQnTqfg2QC2Ur12WP4lPueDeTgAVPVDP";
+const RECORD_API_KEY = "__SHARED_API_KEY__";
 
 type FsPlain = string | number | boolean | null | FsPlain[] | { [k: string]: FsPlain };
 
