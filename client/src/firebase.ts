@@ -90,14 +90,16 @@ export function saveIdentity(id: Identity): void {
 // When a brand-new user registers, the record API issues a dedicated
 // key for them. The app cannot use that key itself (the key lives in
 // the space's server code), so the issued key is kept here on the
-// device and shown on a blocking screen until the user hands it to
-// their Muse and the space's key is replaced. On a later launch the
-// presence of a pending key means "check whether data reads work
-// now": a successful read means the replacement happened and the
-// pending key is cleared; an auth error means it has not, and the
-// key screen is shown again. Existing users (registered before this
-// flow existed) never have a pending key, so their launches are
-// completely unaffected.
+// device and shown on the key screen at every launch until the user
+// hands it to their Muse and the space's key is replaced (the
+// screen can be closed for the moment, but the pending key is only
+// cleared once a data read succeeds with the swapped key). On a
+// later launch the presence of a pending key means "check whether
+// data reads work now": a successful read means the replacement
+// happened and the pending key is cleared; an auth error means it
+// has not, and the key screen is shown again. Existing users
+// (registered before this flow existed) never have a pending key,
+// so their launches are completely unaffected.
 
 export interface PendingDedicatedKey { userId: string; apiKey: string }
 

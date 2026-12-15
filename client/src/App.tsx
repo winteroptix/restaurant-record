@@ -12,7 +12,7 @@ import {
 clearPendingDedicatedKey, clearShopsCache, decodeFollowCode, fetchFollowsFromProfile, fetchStamps, fsAddDoc, fsDeleteDoc, fsGetDoc, fsList, fsSetDoc, isAuthError, loadFollows, loadIdentity, loadPendingDedicatedKey, loadPendingFollows, loadShopsCache,
 newId, saveFollows, saveFollowsToProfile, saveIdentity, savePendingDedicatedKey, savePendingFollows, saveShopsCache, type Follow, type Identity, type PendingDedicatedKey, type Plain,
 } from "./firebase";
-import type { AiShopRequest, FShop, PickRequest, PlaceCandidate } from "./shopTypes";
+import type { AiShopRequest, FShop, NearbyRequest, NearbyResult, PickRequest, PlaceCandidate } from "./shopTypes";
 import { IconChevronDown, IconChevronUp, IconCompass, IconList, IconMap, IconPlus, IconSearch, IconSettings, IconSparkle, IconUsers } from "./icons";
 
 setFailureNoticeText((_error, message) => {
@@ -342,18 +342,24 @@ function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string, 
   );
 }
 
-// Blocking screen shown after a first-time registration issued a
-// dedicated key, and again on later launches while the space still
-// cannot read data with its current key (auth error = the swap has
-// not happened yet). The user carries a ready-to-send message (the
-// key embedded in a full instruction sentence) to their Muse, so
-// the message is shown selectable with a copy button that copies the
-// whole message; the key itself also stays shown large and
-// selectable. The confirm button re-probes a data read: success
-// clears the pending key (handled by the caller) and opens the app.
-function DedicatedKeyScreen({ pending, onConfirm, checking, message }: {
+// Key screen shown after a first-time registration issued a
+// dedicated key, and again at every later launch while the key is
+// still pending (v1.2.20: it keeps coming back until the swap is
+// confirmed — the user carries the key to their Muse, so the key
+// must stay reachable until then). Rendered as an overlay over the
+// app: the user can close it for the moment, but closing never
+// clears the pending key, so it reappears on the next launch and
+// can be reopened any time from the settings tab. The user carries
+// a ready-to-send message (the key embedded in a full instruction
+// sentence) to their Muse, so the message is shown selectable
+// with a copy button that copies the whole message; the key itself
+// also stays shown large and selectable. The confirm button
+// re-probes a data read: success clears the pending key (handled
+// by the caller) and the screen disappears for good.
+function DedicatedKeyScreen({ pending, onConfirm, onClose, checking, message }: {
   pending: PendingDedicatedKey;
   onConfirm: () => void;
+  onClose: () => void;
   checking: boolean;
   message: string;
 }) {
@@ -409,14 +415,16 @@ function DedicatedKeyScreen({ pending, onConfirm, checking, message }: {
     setCopyMessage("文章を選択しました。そのままコピーしてください");
   };
   return (
-    <div className="mx-auto w-full max-w-md px-4 pb-16 pt-10">
+    <div className="fixed inset-0 z-50 overflow-y-auto bg-[var(--bg)]" role="dialog" aria-modal="true" aria-label="専用キーのご案内">
+      <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      <div className="mx-auto w-full max-w-md px-4 pb-16 pt-10">
       <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
         <h1 className="font-display text-xl font-semibold">あなた専用のキーが発行されました</h1>
         <p className="mt-3 text-sm leading-relaxed">
           下の文章を Muse にこのまま送ってください。キーだけでは伝わらないので、文章ごと送るのが確実です。
         </p>
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-          差し替えが終わるまでアプリは使えません。差し替えが終わったら、この画面で「差し替えを確認する」を押すか、アプリを開き直してください。確認できたら通常の画面に進みます。
+          差し替えが終わるまで、店のデータは読み込めません。この画面は閉じることもできますが、差し替えが確認できるまで、アプリを開くたびに表示されます。差し替えが終わったら、この画面で「差し替えを確認する」を押してください。確認できたら通常の画面に進みます。
         </p>
         <div className="mt-5">
           <label htmlFor="dedicated-key-message" className="mb-1 block text-sm font-medium">Muse に送る文章</label>
@@ -454,8 +462,12 @@ function DedicatedKeyScreen({ pending, onConfirm, checking, message }: {
           {message && <p role="status" className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{message}</p>}
         </div>
         <p className="mt-4 text-xs leading-relaxed text-[var(--dim)]">
-          このキーはあなた専用です。他の人に渡さないでください。この画面は、差し替えが確認できるまで次回起動時にも表示されます。
+          このキーはあなた専用です。他の人に渡さないでください。この画面は、差し替えが確認できるまで次回起動時にも表示されます。設定タブの「専用キーを表示」からも開けます。
         </p>
+        <button type="button" onClick={onClose} className="mt-5 w-full rounded-lg border border-[var(--border)] px-4 py-3 font-medium">
+          閉じる（次回起動時にまた表示されます）
+        </button>
+      </div>
       </div>
     </div>
   );
@@ -512,15 +524,22 @@ export function App() {
   const [identity, setIdentity] = useState<Identity | null>(() => loadIdentity());
   const [booting, setBooting] = useState(true);
   const [follows, setFollows] = useState<Follow[]>(() => loadFollows());
-  // Dedicated-key gate (v1.2.16): a pending key on this device means a
-  // first-time registration issued a key that still has to replace the
-  // space's key. While it is pending, the key screen blocks the app.
-  // A key issued in this very session never auto-clears (the user must
-  // see it first); on a later launch a successful data read clears
-  // it, an auth error keeps the screen up. Devices with no pending
-  // key — every existing user — skip all of this.
+  // Dedicated-key gate (v1.2.16, reworked v1.2.20): a pending key on
+  // this device means a first-time registration issued a key that
+  // still has to replace the space's key. While a key is pending,
+  // the key screen is shown at every launch as an overlay. The user
+  // can close it for the moment, but it comes back on the next
+  // launch — and from the settings tab — until a successful data
+  // read proves the swap happened, which clears the pending key for
+  // good. A key issued in this very session never auto-clears (the
+  // user must see it first); devices with no pending key — every
+  // existing user — skip all of this.
   const [pendingKey, setPendingKey] = useState<PendingDedicatedKey | null>(() => loadPendingDedicatedKey());
   const pendingJustIssuedRef = useRef(false);
+  // Session-only dismissal of the key screen: closing it never
+  // clears the pending key, so the screen returns on the next
+  // launch (and can be reopened any time from the settings tab).
+  const [keyScreenDismissed, setKeyScreenDismissed] = useState(false);
   const [keyChecking, setKeyChecking] = useState(false);
   const [keyMessage, setKeyMessage] = useState("");
   const keyProbeDoneRef = useRef<string | null>(null);
@@ -537,6 +556,10 @@ export function App() {
   const [myShops, setMyShops] = useState<FShop[]>(() => initialCache?.myShops ?? []);
   const [aiRequests, setAiRequests] = useState<AiShopRequest[]>(() => initialCache?.aiRequests ?? []);
   const [pickRequests, setPickRequests] = useState<PickRequest[]>(() => initialCache?.pickRequests ?? []);
+  // Nearby-search requests (kind:"nearby", v1.2.18) share the
+  // ai_requests collection; they are tracked separately because a
+  // finished one carries its result shops in the document itself.
+  const [nearbyRequests, setNearbyRequests] = useState<NearbyRequest[]>([]);
   const [friendShops, setFriendShops] = useState<FShop[]>(() => initialCache?.friendShops ?? []);
   // Latest friend shops as loadAll last produced them (starting from
   // the cache). A friend whose background refetch fails keeps these
@@ -605,8 +628,9 @@ export function App() {
       friends: FShop[] | null;
       requests: AiShopRequest[] | null;
       pickRequests: PickRequest[] | null;
+      nearby: NearbyRequest[] | null;
       picks: PickBoard[] | null;
-    } = { mine: null, friends: null, requests: null, pickRequests: null, picks: null };
+    } = { mine: null, friends: null, requests: null, pickRequests: null, nearby: null, picks: null };
     const advanceStage = (n: number) => setLoadStage((s) => Math.max(s, n));
     const stampsPromise = startStamps !== undefined
       ? Promise.resolve(startStamps)
@@ -693,8 +717,61 @@ export function App() {
       myPickReqs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       fetched.pickRequests = myPickReqs;
       setPickRequests(myPickReqs);
+      // Nearby-search requests (kind:"nearby") also live in
+      // ai_requests. A finished one carries its result shops in a
+      // results array on the same document; the nearby tab reads
+      // them from here (and polls the document directly while a
+      // search is running).
+      const myNearbyReqs = mineDocs
+        .filter((d) => str(d.data.kind) === "nearby")
+        .map((d): NearbyRequest => {
+          const originLat = num(d.data.lat) ?? 0;
+          const originLng = num(d.data.lng) ?? 0;
+          const rawResults = Array.isArray(d.data.results) ? d.data.results : null;
+          const results: NearbyResult[] | null = rawResults === null ? null : rawResults
+            .filter((s): s is { [k: string]: Plain } => typeof s === "object" && s !== null && !Array.isArray(s))
+            .flatMap((s): NearbyResult[] => {
+              const name = str(s.name);
+              const rLat = num(s.lat);
+              const rLng = num(s.lng);
+              if (!name || rLat === null || rLng === null) return [];
+              const openStateRaw = str(s.openState);
+              return [{
+                name,
+                address: str(s.address),
+                lat: rLat,
+                lng: rLng,
+                distanceM: num(s.distanceM) ?? haversineM(originLat, originLng, rLat, rLng),
+                category: str(s.category),
+                cuisine: str(s.cuisine),
+                googleRating: num(s.googleRating),
+                googleRatingCount: num(s.googleRatingCount),
+                openingHours: str(s.openingHours),
+                openState: openStateRaw === "open" || openStateRaw === "closed" ? openStateRaw : "unknown",
+                closeTime: str(s.closeTime),
+                phone: str(s.phone),
+                website: str(s.website),
+              }];
+            });
+          return {
+            id: d.id,
+            userId: me.userId,
+            displayName: str(d.data.displayName) ?? "",
+            lat: originLat,
+            lng: originLng,
+            radiusM: num(d.data.radiusM) ?? 800,
+            keyword: str(d.data.keyword),
+            state: str(d.data.state) ?? "pending",
+            resultNote: str(d.data.resultNote),
+            results,
+            createdAt: str(d.data.createdAt) ?? new Date(0).toISOString(),
+          };
+        });
+      myNearbyReqs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      fetched.nearby = myNearbyReqs;
+      setNearbyRequests(myNearbyReqs);
       const mine = mineDocs
-        .filter((d) => str(d.data.kind) !== "pick")
+        .filter((d) => str(d.data.kind) !== "pick" && str(d.data.kind) !== "nearby")
         .map((d): AiShopRequest => ({
           id: d.id,
           userId: me.userId,
@@ -819,6 +896,21 @@ export function App() {
         followUserIds: fl.map((f) => f.userId),
       });
     }
+    // Dedicated-key gate: my own shops loading successfully means
+    // the space's current key can read data, i.e. it is no longer
+    // the registration-only key and the dedicated-key swap has
+    // happened — clear any pending key kept on this device so the
+    // key screen stops appearing. A key issued in this very session
+    // is exempt (the user must see it first; the key screen's own
+    // confirm button can still clear it).
+    if (fetched.mine !== null && !pendingJustIssuedRef.current) {
+      const pending = loadPendingDedicatedKey();
+      if (pending && pending.userId === me.userId) {
+        clearPendingDedicatedKey();
+        setPendingKey(null);
+        setKeyMessage("");
+      }
+    }
     setLoaded(true);
     setLoadError(errors[0] ?? "");
   }, []);
@@ -879,6 +971,7 @@ export function App() {
         setMyShops([]);
         setFriendShops([]);
         friendShopsRef.current = [];
+        setNearbyRequests([]);
         setLoaded(false);
       }
     }
@@ -1044,23 +1137,6 @@ export function App() {
     if (data.memo.trim()) void judgeShopById(id, data.name, data.memo);
   }, [identity, writeShop, refresh, judgeShopById]);
 
-  const addWantShop = useCallback(async (input: {
-    name: string; lat: number | null; lng: number | null; address: string | null;
-    category: string | null; openingHours: string | null; osmRef: string | null;
-  }) => {
-    if (!identity) throw new Error("表示名の登録が必要です。");
-    const shop: FShop = {
-      id: newId(), ownerId: identity.userId, ownerName: null,
-      name: input.name, memo: "", status: "want",
-      aiLevel: null, aiReason: null, userLevel: null, address: input.address, lat: input.lat, lng: input.lng,
-      category: input.category, openingHours: input.openingHours, osmRef: input.osmRef,
-      photoUrl: null, createdAt: new Date().toISOString(),
-      phone: null, website: null, nearestStation: null, priceRange: null, regularHoliday: null, description: null, googleRating: null, googleRatingCount: null, tabelogScore: null, tabelogUrl: null, googlePlaceId: null,
-    };
-    await writeShop(shop);
-    refresh();
-  }, [identity, writeShop, refresh]);
-
   const submitAiRequest = useCallback(async (input: AiRequestInput) => {
     if (!identity) throw new Error("表示名の登録が必要です。");
     await fsAddDoc("ai_requests", {
@@ -1128,6 +1204,55 @@ export function App() {
     });
     refresh();
   }, [identity, refresh]);
+
+  // Nearby search is a request too (v1.2.18): the space only writes
+  // a kind="nearby" document into ai_requests with the current
+  // position and radius, and the user's Muse finds real
+  // shops around the point and writes the results back into the
+  // same document. Since v1.2.21 the request also carries the
+  // user's free-text keyword when they typed one (e.g. ラーメン,
+  // 人気の蕎麦屋); a blank keyword is omitted from the document
+  // entirely, which keeps the plain nearest-first search. Returns
+  // the new request's id so the panel can poll that document
+  // directly.
+  const submitNearbyRequest = useCallback(async (input: { lat: number; lng: number; radiusM: number; keyword: string }): Promise<string> => {
+    if (!identity) throw new Error("表示名の登録が必要です。");
+    const keyword = input.keyword.trim();
+    const id = await fsAddDoc("ai_requests", {
+      userId: identity.userId,
+      displayName: identity.displayName,
+      kind: "nearby",
+      lat: input.lat,
+      lng: input.lng,
+      radiusM: input.radiusM,
+      ...(keyword !== "" ? { keyword } : {}),
+      state: "pending",
+      createdAt: new Date().toISOString(),
+    });
+    refresh();
+    return id;
+  }, [identity, refresh]);
+
+  // Save one nearby-search result into my own shop list as a
+  // want-to-go shop, carrying over the facts the AI processor
+  // attached to it (ratings, phone, website, opening hours).
+  const addNearbyWant = useCallback(async (result: NearbyResult) => {
+    if (!identity) throw new Error("表示名の登録が必要です。");
+    const shop: FShop = {
+      id: newId(), ownerId: identity.userId, ownerName: null,
+      name: result.name, memo: "", status: "want",
+      aiLevel: null, aiReason: null, userLevel: null,
+      address: result.address, lat: result.lat, lng: result.lng,
+      category: result.cuisine ?? result.category, openingHours: result.openingHours, osmRef: null,
+      photoUrl: null, createdAt: new Date().toISOString(),
+      phone: result.phone, website: result.website,
+      nearestStation: null, priceRange: null, regularHoliday: null, description: null,
+      googleRating: result.googleRating, googleRatingCount: result.googleRatingCount,
+      tabelogScore: null, tabelogUrl: null, googlePlaceId: null,
+    };
+    await writeShop(shop);
+    refresh();
+  }, [identity, writeShop, refresh]);
 
   // Change who one of my finished boards is shared with. fsSetDoc
   // patches only the given fields, so the rest of the board document
@@ -1458,25 +1583,12 @@ export function App() {
             // user has had the chance to copy the key.
             pendingJustIssuedRef.current = true;
             setKeyMessage("");
+            setKeyScreenDismissed(false);
             setPendingKey({ userId: id.userId, apiKey: issuedKey });
           }
           setIdentity(id);
           if (warning) setNotice(warning);
         }} />
-      </div>
-    );
-  }
-
-  if (pendingKey && pendingKey.userId === identity.userId) {
-    return (
-      <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-        <SafeAreaTopScrim backgroundColor="var(--bg)" />
-        <DedicatedKeyScreen
-          pending={pendingKey}
-          onConfirm={() => void probeKeySwap(true)}
-          checking={keyChecking}
-          message={keyMessage}
-        />
       </div>
     );
   }
@@ -1495,6 +1607,9 @@ export function App() {
         {loadError && (
           <div className="mb-3 rounded-lg border border-[var(--accent)] bg-[var(--surface)] p-3">
             <p className="text-sm text-[var(--accent)]">{loadError}</p>
+            {!(pendingKey && pendingKey.userId === identity.userId) && isAuthError(loadError) && (
+              <p className="mt-2 text-sm leading-relaxed">キーの差し替えが未完了の可能性があります。配布元に再発行を依頼してください。</p>
+            )}
             <button type="button" onClick={refresh} className="mt-2 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm font-medium">もう一度読み込む</button>
           </div>
         )}
@@ -1652,9 +1767,7 @@ export function App() {
         {loaded && tab === "nearby" && (
           <div className="space-y-3">
             <SectionTitle>近くの店</SectionTitle>
-            <NearbyPanel onAddWant={async (place) => {
-              await addWantShop({ name: place.name, lat: place.lat, lng: place.lng, address: place.address, category: place.cuisine ?? place.category, openingHours: place.openingHours, osmRef: place.osmRef });
-            }} />
+            <NearbyPanel nearbyRequests={nearbyRequests} myUserId={identity.userId} onSubmitNearby={submitNearbyRequest} onAddWant={addNearbyWant} />
           </div>
         )}
 
@@ -1686,8 +1799,16 @@ export function App() {
         {loaded && tab === "settings" && (
           <div className="space-y-3">
             <SectionTitle>設定</SectionTitle>
+            {pendingKey && pendingKey.userId === identity.userId && (
+              <section className="rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] p-4">
+                <p className="text-sm leading-relaxed">専用キーの差し替えが、まだ確認できていません。キーはこの端末に保持されています。</p>
+                <button type="button" onClick={() => setKeyScreenDismissed(false)} className="mt-3 rounded-lg bg-[var(--accent)] px-4 py-2 font-semibold text-[var(--on-accent)]">
+                  専用キーを表示
+                </button>
+              </section>
+            )}
             <SettingsPanel key={identity.displayName} identity={identity} onRename={rename} onImport={importShops} />
-            <p className="pt-1 text-center text-xs text-[var(--dim)]">アプリのバージョン：{APP_VERSION}（自動更新の見張りに対応しています）</p>
+            <p className="pt-1 text-center text-xs text-[var(--dim)]">アプリのバージョン：{APP_VERSION}</p>
           </div>
         )}
       </main>
@@ -1714,6 +1835,16 @@ export function App() {
         <Sheet title="店を登録" onClose={() => setAdding(false)}>
           <ShopForm onSave={addShop} onDone={() => setAdding(false)} aiRequest={{ requests: aiRequests, onSubmit: submitAiRequest, onDelete: deleteAiRequest, existingShopNames: myShopNames }} />
         </Sheet>
+      )}
+
+      {pendingKey && pendingKey.userId === identity.userId && !keyScreenDismissed && (
+        <DedicatedKeyScreen
+          pending={pendingKey}
+          onConfirm={() => void probeKeySwap(true)}
+          onClose={() => setKeyScreenDismissed(true)}
+          checking={keyChecking}
+          message={keyMessage}
+        />
       )}
     </div>
   );

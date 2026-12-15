@@ -1,19 +1,17 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { MapViewer } from "@hatch/space-sdk/map";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import QRCode from "qrcode";
 import jsQR from "jsqr";
-import { api, type ApiResponse } from "./api";
 import { directionsUrl, formatScore, FRIEND_PIN_COLOR, GroupedShopCard, groupPinColor, SectionTitle } from "./components";
-import type { PickRequest } from "./shopTypes";
+import type { NearbyRequest, NearbyResult, PickRequest } from "./shopTypes";
 import { registrantNames, type ShopGroup } from "./shopGroups";
-import { decodeFollowCode, encodeFollowCode, type Follow, type Identity } from "./firebase";
-import { IconCamera, IconClock, IconCopy, IconExternal, IconNav, IconQr, IconSparkle, IconStar, IconTrash, IconUpload, IconUser, IconUsers } from "./icons";
+import { decodeFollowCode, encodeFollowCode, fsGetDoc, fsList, type Follow, type Identity, type Plain } from "./firebase";
+import { IconCamera, IconClock, IconCopy, IconExternal, IconGlobe, IconNav, IconPhone, IconQr, IconSparkle, IconStar, IconTrash, IconUpload, IconUser, IconUsers } from "./icons";
 
 const FIELDS = actionFields<typeof Actions>();
-type NearbyPlace = ApiResponse<typeof api, "searchNearbyOpen">["places"][number];
 
 function escapeHtml(s: string): string {
 return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]?? c));
@@ -108,86 +106,506 @@ return `<div title="${escapeHtml(place.label)}" style="position:relative;width:$
 );
 }
 
-// ---------- nearby open-now search ----------
+// ---------- nearby search (AI request flow, v1.2.18) ----------
+//
+// The search itself no longer runs in the space. Pressing the search
+// button only writes a kind:"nearby" document into ai_requests
+// (current position, radius, and — since v1.2.21 — the user's
+// free-text keyword when they typed one, replacing the old fixed
+// genre select); the user's Muse picks it up
+// from the chat side, finds real shops around the point with Google
+// Places and web search, and writes the outcome back into the same
+// document (state "done" + results, or "not_found"). This panel
+// polls that document every few seconds while it is pending, shows
+// staged progress with an elapsed counter like the pickup flow,
+// gives up with a timeout message after about 3 minutes — but only
+// after one final read of the request document at the deadline, so
+// a write-back that lands right at the limit shows its results
+// instead of flashing the timeout first — and never creates a
+// second request while one is still fresh and pending (a repeated
+// press adopts the in-flight request instead), since duplicates
+// double the processor's work. Once results arrive, they are shown
+// under a map of the same area:
+// the current position plus one pin per shop, colored by whether
+// the shop is open now, with pin taps and card taps selecting each
+// other. Reopening the tab restores the last search: the panel
+// reads the request documents itself on mount (and keeps adopting
+// newer states from the app-level load), instead of depending on
+// a single one-shot hand-off of app state (v1.2.19 — the one-shot
+// adoption could consume itself on an unfinished or superseded
+// request and then never show the finished results).
 
 function distanceLabel(m: number): string {
 return m < 1000? `${m}m`: `${(m / 1000).toFixed(1)}km`;
 }
 
-export function NearbyPanel({ onAddWant}: { onAddWant: (place: NearbyPlace) => Promise<void>}) {
-const [category, setCategory] = useState<"all" | "restaurant" | "ramen" | "cafe" | "izakaya">("all");
+function nearbyHaversineM(lat1: number, lng1: number, lat2: number, lng2: number): number {
+const R = 6371000;
+const toRad = (d: number) => (d * Math.PI) / 180;
+const dLat = toRad(lat2 - lat1);
+const dLng = toRad(lng2 - lng1);
+const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+return Math.round(2 * R * Math.asin(Math.sqrt(a)));
+}
+
+function plainStr(v: Plain | undefined): string | null {
+return typeof v === "string" && v !== ""? v: null;
+}
+function plainNum(v: Plain | undefined): number | null {
+return typeof v === "number"? v: null;
+}
+
+// Parse one results array out of a nearby request document. Entries
+// without a usable name or coordinates are dropped (a pin and a
+// distance cannot be shown for them); a missing distanceM is
+// recomputed from the search origin so the radius filter and the
+// distance sort below always have a real number to work with.
+function parseNearbyResults(raw: Plain | undefined, origin: { lat: number; lng: number}): NearbyResult[] {
+if (!Array.isArray(raw)) return [];
+const out: NearbyResult[] = [];
+for (const item of raw) {
+if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+const rec = item as { [k: string]: Plain};
+const name = plainStr(rec.name);
+const lat = plainNum(rec.lat);
+const lng = plainNum(rec.lng);
+if (!name || lat === null || lng === null) continue;
+const distanceM = plainNum(rec.distanceM) ?? nearbyHaversineM(origin.lat, origin.lng, lat, lng);
+const openStateRaw = plainStr(rec.openState);
+out.push({
+name,
+address: plainStr(rec.address),
+lat,
+lng,
+distanceM,
+category: plainStr(rec.category),
+cuisine: plainStr(rec.cuisine),
+googleRating: plainNum(rec.googleRating),
+googleRatingCount: plainNum(rec.googleRatingCount),
+openingHours: plainStr(rec.openingHours),
+openState: openStateRaw === "open" || openStateRaw === "closed"? openStateRaw: "unknown",
+closeTime: plainStr(rec.closeTime),
+phone: plainStr(rec.phone),
+website: plainStr(rec.website),
+});
+}
+return out;
+}
+
+// Results are shown nearest-first and never beyond the searched
+// radius — the processor is asked to stay inside it, but the client
+// enforces it too so an over-wide answer cannot leak in.
+function finishNearbyResults(results: NearbyResult[], radiusM: number): NearbyResult[] {
+return results.filter((r) => r.distanceM <= radiusM).sort((a, b) => a.distanceM - b.distanceM);
+}
+
+// Pin colors by open state. Open shops take the friend green the app
+// already uses for "open / done" accents; closed shops a quiet grey;
+// unknown a muted amber so it reads as "check before you go".
+const NEARBY_PIN_OPEN = "#3e7c43";
+const NEARBY_PIN_CLOSED = "#8d8375";
+const NEARBY_PIN_UNKNOWN = "#b07d2b";
+const NEARBY_PIN_CURRENT = "#2563eb";
+
+function nearbyPinColor(r: NearbyResult): string {
+if (r.openState === "open") return NEARBY_PIN_OPEN;
+if (r.openState === "closed") return NEARBY_PIN_CLOSED;
+return NEARBY_PIN_UNKNOWN;
+}
+
+// Zoom that frames the searched radius around the current position
+// (approximate fit for a phone-width map at Japanese latitudes).
+function nearbyZoomForRadius(radiusM: number): number {
+if (radiusM <= 500) return 15;
+if (radiusM <= 800) return 14;
+if (radiusM <= 1500) return 13;
+return 12;
+}
+
+const NEARBY_TIMEOUT_MS = 180000;
+
+type NearbyPhase = "idle" | "locating" | "pending" | "done" | "not_found" | "timeout" | "error";
+
+function nearbyStageLabel(elapsedSec: number): string {
+if (elapsedSec < 10) return "AIが現在地の周辺を調べています";
+if (elapsedSec < 30) return "営業中かどうかを営業時間で確認しています";
+if (elapsedSec < 70) return "評価や口コミ件数を集めています";
+return "結果をまとめています。もう少しお待ちください";
+}
+
+// A past nearby request in the shape the restore logic works with.
+// Both sources of past requests fit it: the app-level load's
+// NearbyRequest (results already parsed) and a request document
+// this panel read itself via nearbyFromDoc below.
+interface AdoptableNearby {
+id: string;
+lat: number;
+lng: number;
+radiusM: number;
+keyword: string | null;
+state: string;
+resultNote: string | null;
+results: NearbyResult[] | null;
+createdAt: string;
+}
+
+// Which past request, if any, a freshly opened panel should show:
+// the newest one — resuming it while it is still fresh and pending,
+// showing its outcome once it has settled. A newest request that
+// has been pending past the timeout no longer blocks an older
+// finished one: the finished results are what the user came back
+// for, so they win over a stale spinner that will never resolve.
+function pickAdoptableNearby(reqs: AdoptableNearby[]): AdoptableNearby | null {
+const newest = reqs[0];
+if (!newest) return null;
+if (newest.state === "pending") {
+if (Date.now() - new Date(newest.createdAt).getTime() < NEARBY_TIMEOUT_MS) return newest;
+return reqs.find((r) => r.state === "done" || r.state === "not_found") ?? null;
+}
+if (newest.state === "done" || newest.state === "not_found") return newest;
+return null;
+}
+
+// One nearby request document (ai_requests, kind:"nearby") read by
+// this panel itself, converted to AdoptableNearby. Returns null for
+// a document that is not a usable nearby request of this account.
+function nearbyFromDoc(id: string, data: { [k: string]: Plain }, userId: string): AdoptableNearby | null {
+if (plainStr(data.userId) !== userId) return null;
+if (plainStr(data.kind) !== "nearby") return null;
+const lat = plainNum(data.lat);
+const lng = plainNum(data.lng);
+if (lat === null || lng === null) return null;
+const state = plainStr(data.state) ?? "pending";
+return {
+id,
+lat,
+lng,
+radiusM: plainNum(data.radiusM) ?? 800,
+keyword: plainStr(data.keyword),
+state,
+resultNote: plainStr(data.resultNote),
+results: state === "done" ? parseNearbyResults(data.results, { lat, lng }) : null,
+createdAt: plainStr(data.createdAt) ?? new Date(0).toISOString(),
+};
+}
+
+export function NearbyPanel({ nearbyRequests, myUserId, onSubmitNearby, onAddWant}: {
+nearbyRequests: NearbyRequest[];
+myUserId: string;
+onSubmitNearby: (input: { lat: number; lng: number; radiusM: number; keyword: string}) => Promise<string>;
+onAddWant: (result: NearbyResult) => Promise<void>;
+}) {
+const [keyword, setKeyword] = useState("");
+// The keyword of the search currently being waited on or shown
+// (typed in this panel, or carried by a restored request), so the
+// pending and result headings can name what was searched for.
+const [searchedKeyword, setSearchedKeyword] = useState<string | null>(null);
 const [radius, setRadius] = useState(800);
-const [places, setPlaces] = useState<NearbyPlace[] | null>(null);
+const [phase, setPhase] = useState<NearbyPhase>("idle");
+const [errorMessage, setErrorMessage] = useState("");
+const [origin, setOrigin] = useState<{ lat: number; lng: number} | null>(null);
+const [searchedRadius, setSearchedRadius] = useState(800);
+const [activeId, setActiveId] = useState<string | null>(null);
+const [startedAt, setStartedAt] = useState<number | null>(null);
+const [elapsedSec, setElapsedSec] = useState(0);
+const [results, setResults] = useState<NearbyResult[]>([]);
+const [resultNote, setResultNote] = useState<string | null>(null);
 const [fetchedAt, setFetchedAt] = useState<string | null>(null);
-const [geoError, setGeoError] = useState("");
-const [locating, setLocating] = useState(false);
-const [addedIds, setAddedIds] = useState<Set<string>>(new Set());
+const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
+const [mapUnavailable, setMapUnavailable] = useState(false);
+const [addedKeys, setAddedKeys] = useState<Set<string>>(new Set());
+const [addingKey, setAddingKey] = useState<string | null>(null);
+const cardRefs = useRef(new Map<number, HTMLLIElement>());
+// True once the user starts a search from this panel: that search
+// drives itself, and the restore logic below never overrides it.
+const ownSearchRef = useRef(false);
+// Synchronous in-flight guard for the search button: a second
+// press in the same tick (double tap) must not start a second
+// search before the phase state has had a chance to disable the
+// button. Cleared whenever the phase leaves locating/pending.
+const searchInFlightRef = useRef(false);
+// The request id whose deadline final check has already run, so
+// the check happens exactly once per search.
+const timeoutCheckedRef = useRef<string | null>(null);
+// The past request currently shown by the restore logic, keyed by
+// request id + state so the same adoption never runs twice — while
+// a request adopted as pending is adopted again in its finished
+// form once a later load reports it settled.
+const adoptedKeyRef = useRef<string | null>(null);
 
-const search = useMutation({
-mutationFn: (pos: { lat: number; lng: number}) => api.searchNearbyOpen({ lat: pos.lat, lng: pos.lng, radiusM: radius, category}),
-onSuccess: (data) => {
-const order = { open: 0, unknown: 1, closed: 2} as const;
-setPlaces([...data.places].sort((a, b) => order[a.openState] - order[b.openState] || a.distanceM - b.distanceM));
-setFetchedAt(data.fetchedAt);
-},
-onError: (e) => setGeoError(e instanceof Error? e.message: "検索に失敗しました。"),
-});
-const searchRef = useRef(search);
-searchRef.current = search;
+const resultKey = (r: NearbyResult) => `${r.name}|${r.lat}|${r.lng}`;
 
-// Watchdog: never sit on 「検索中…」 forever — if the lookup has not
-// settled in 45 seconds, stop, explain, and let the button retry.
-const searchPending = search.isPending;
+// Reflect one nearby request document's state in the panel.
+// Returns true when the document has settled (done / not_found /
+// error) and the phase was moved accordingly; false while it is
+// still pending. Shared by the poller and by the deadline final
+// check, so both read the document the same way.
+const applyNearbyDoc = useCallback((doc: { [k: string]: Plain } | null): boolean => {
+if (!doc || !origin) return false;
+const state = typeof doc.state === "string"? doc.state: "pending";
+if (state === "done") {
+const parsed = parseNearbyResults(doc.results, origin);
+setResults(finishNearbyResults(parsed, searchedRadius));
+setFetchedAt(new Date().toISOString());
+setSelectedIdx(null);
+setPhase("done");
+return true;
+}
+if (state === "not_found") {
+setResultNote(plainStr(doc.resultNote));
+setPhase("not_found");
+return true;
+}
+if (state === "error") {
+setErrorMessage(plainStr(doc.resultNote) ?? "検索中にエラーが発生しました。時間をおいてもう一度お試しください。");
+setPhase("error");
+return true;
+}
+return false;
+}, [origin, searchedRadius]);
+
+// The in-flight guard only spans one search: once the phase
+// settles (or falls back to idle), the next press may start one.
 useEffect(() => {
-if (!searchPending) return;
-const timer = setTimeout(() => {
-searchRef.current.reset();
-setGeoError("検索がタイムアウトしました。時間をおいてもう一度お試しください。");
-}, 45000);
-return () => clearTimeout(timer);
-}, [searchPending]);
+if (phase !== "locating" && phase !== "pending") searchInFlightRef.current = false;
+}, [phase]);
 
-const addWant = useMutation({
-mutationFn: (place: NearbyPlace) => onAddWant(place),
-onSuccess: (_data, place) => setAddedIds((prev) => new Set(prev).add(place.osmRef)),
-onError: (e) => setGeoError(e instanceof Error? e.message: "追加できませんでした。"),
-});
+// Elapsed-seconds ticker while a search is being located or
+// processed; the timeout is judged off the same clock.
+useEffect(() => {
+if ((phase !== "locating" && phase !== "pending") || startedAt === null) return;
+const update = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+update();
+const timer = setInterval(update, 500);
+return () => clearInterval(timer);
+}, [phase, startedAt]);
+
+// About 3 minutes without an answer: before showing the timeout,
+// read the request document one last time. The processor's
+// write-back can land right at the deadline, and a search that has
+// in fact finished must show its results, not the timeout message
+// (which then flipped to the results a moment later). Only a
+// request still pending — or unreadable — on that final check
+// gets the timeout display; the phase change tears the poller
+// down either way. The check runs exactly once per request.
+useEffect(() => {
+if (phase !== "pending" || startedAt === null || !activeId) return;
+if (Date.now() - startedAt < NEARBY_TIMEOUT_MS) return;
+if (timeoutCheckedRef.current === activeId) return;
+timeoutCheckedRef.current = activeId;
+let cancelled = false;
+void (async () => {
+let settled = false;
+try {
+const doc = await fsGetDoc(`ai_requests/${activeId}`);
+if (cancelled) return;
+settled = applyNearbyDoc(doc);
+} catch { /* unreadable counts as still pending: timeout below */ }
+if (!cancelled && !settled) setPhase("timeout");
+})();
+return () => { cancelled = true; };
+}, [phase, startedAt, elapsedSec, activeId, applyNearbyDoc]);
+
+// Poll the active request document until it settles. A read failure
+// is not fatal — the next tick retries — because the processor may
+// be mid-write.
+useEffect(() => {
+if (phase !== "pending" || !activeId || !origin) return;
+let cancelled = false;
+const tick = async () => {
+try {
+const doc = await fsGetDoc(`ai_requests/${activeId}`);
+if (cancelled || !doc) return;
+applyNearbyDoc(doc);
+} catch { /* retried on the next tick */ }
+};
+void tick();
+const timer = setInterval(() => void tick(), 4000);
+return () => { cancelled = true; clearInterval(timer);};
+}, [phase, activeId, origin, applyNearbyDoc]);
+
+// Show one past request in this panel: resume polling for a fresh
+// pending one, display a finished one's results, or show why
+// nothing was found.
+const adoptNearby = useCallback((req: AdoptableNearby) => {
+const key = `${req.id}:${req.state}`;
+if (adoptedKeyRef.current === key) return;
+adoptedKeyRef.current = key;
+setOrigin({ lat: req.lat, lng: req.lng });
+setSearchedRadius(req.radiusM);
+setRadius(req.radiusM);
+setSearchedKeyword(req.keyword);
+if (req.keyword) setKeyword(req.keyword);
+if (req.state === "pending") {
+const started = new Date(req.createdAt).getTime();
+setActiveId(req.id);
+setStartedAt(started);
+setElapsedSec(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+setPhase("pending");
+} else if (req.state === "done") {
+setResults(finishNearbyResults(req.results ?? [], req.radiusM));
+setFetchedAt(req.createdAt);
+setSelectedIdx(null);
+setPhase("done");
+} else if (req.state === "not_found") {
+setResultNote(req.resultNote);
+setPhase("not_found");
+}
+}, []);
+
+// Adopt from the app-level load whenever it delivers a request
+// this panel has not shown yet. The load repeats on a cycle, so a
+// search that finished while this tab was already open is picked
+// up here as well; the previous one-shot adoption missed exactly
+// that case whenever the first delivery was an unfinished or
+// superseded request.
+useEffect(() => {
+if (ownSearchRef.current) return;
+const picked = pickAdoptableNearby(nearbyRequests);
+if (picked) adoptNearby(picked);
+}, [nearbyRequests, adoptNearby]);
+
+// Restore directly from the request documents when this panel
+// opens, instead of depending only on the app-level load having
+// delivered them into props: the app-level list can be served from
+// the on-device cache or predate the search, and then a finished
+// search never reappeared. Read ai_requests here, take this
+// account's nearby requests newest-first, and adopt the pick —
+// this is what makes a finished search show again when the tab is
+// reopened. The app-level adoption above stays as a second source.
+useEffect(() => {
+let cancelled = false;
+void (async () => {
+try {
+const docs = await fsList("ai_requests");
+if (cancelled || ownSearchRef.current) return;
+const mine = docs
+.map((d) => nearbyFromDoc(d.id, d.data, myUserId))
+.filter((r): r is AdoptableNearby => r !== null);
+mine.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+const picked = pickAdoptableNearby(mine);
+if (picked) adoptNearby(picked);
+} catch { /* the app-level adoption above remains as the fallback */ }
+})();
+return () => { cancelled = true; };
+}, [myUserId, adoptNearby]);
 
 const runSearch = () => {
-setGeoError("");
-if (!("geolocation" in navigator)) { setGeoError("この環境では現在地を取得できません。"); return;}
-setLocating(true);
+// Duplicate guard (synchronous): a press while a search from this
+// panel is still being located or processed starts nothing — the
+// button is also disabled in those phases, but the ref closes the
+// gap before the disabled state renders.
+if (searchInFlightRef.current) return;
+searchInFlightRef.current = true;
+ownSearchRef.current = true;
+setErrorMessage("");
+setResultNote(null);
+setSearchedKeyword(keyword.trim() !== ""? keyword.trim(): null);
+if (!("geolocation" in navigator)) { searchInFlightRef.current = false; setErrorMessage("この環境では現在地を取得できません。"); return;}
+setPhase("locating");
+setStartedAt(Date.now());
+setElapsedSec(0);
 // Some webviews never call either geolocation callback; the watchdog
 // guarantees the spinner stops with an explanation instead.
 let settled = false;
 const watchdog = setTimeout(() => {
 if (settled) return;
 settled = true;
-setLocating(false);
-setGeoError("位置情報の取得がタイムアウトしました。電波の良い場所でもう一度お試しください。");
+setPhase("idle");
+setErrorMessage("位置情報の取得がタイムアウトしました。電波の良い場所でもう一度お試しください。");
 }, 12000);
 navigator.geolocation.getCurrentPosition(
-(pos) => { if (settled) return; settled = true; clearTimeout(watchdog); setLocating(false); search.mutate({ lat: pos.coords.latitude, lng: pos.coords.longitude});},
-() => { if (settled) return; settled = true; clearTimeout(watchdog); setLocating(false); setGeoError("現在地を取得できませんでした。位置情報の許可を確認してください。");},
+(pos) => {
+if (settled) return;
+settled = true;
+clearTimeout(watchdog);
+const org = { lat: pos.coords.latitude, lng: pos.coords.longitude};
+setOrigin(org);
+setSearchedRadius(radius);
+setResults([]);
+setSelectedIdx(null);
+setMapUnavailable(false);
+void (async () => {
+// Duplicate guard (across remounts and retries): a nearby
+// request that is still fresh and pending is a search already
+// in flight — a second press that slipped past the panel state
+// (the panel remounted, or the user retried while the first
+// attempt was still being processed) must not create another
+// request, which would double the processor's work. Adopt the
+// in-flight request and keep waiting on it instead. The check
+// is best-effort: when the documents cannot be read, fall
+// through and create the request as usual.
+try {
+const docs = await fsList("ai_requests");
+const mine = docs
+.map((d) => nearbyFromDoc(d.id, d.data, myUserId))
+.filter((r): r is AdoptableNearby => r !== null);
+mine.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+const inFlight = mine.find((r) => r.state === "pending" && Date.now() - new Date(r.createdAt).getTime() < NEARBY_TIMEOUT_MS);
+if (inFlight) {
+adoptNearby(inFlight);
+return;
+}
+} catch { /* fall through to creating the request */ }
+try {
+const id = await onSubmitNearby({ lat: org.lat, lng: org.lng, radiusM: radius, keyword});
+setActiveId(id);
+setStartedAt(Date.now());
+setElapsedSec(0);
+setPhase("pending");
+} catch (e) {
+setPhase("error");
+setErrorMessage(e instanceof Error? e.message: "依頼を送信できませんでした。");
+}
+})();
+},
+() => {
+if (settled) return;
+settled = true;
+clearTimeout(watchdog);
+setPhase("idle");
+setErrorMessage("現在地を取得できませんでした。位置情報の許可を確認してください。");
+},
 { timeout: 10000, maximumAge: 60000},
 );
 };
 
+const selectFromMap = (index: number | null) => {
+// places[0] is the current position, not a shop: tapping it (or
+// tapping off the pins) just clears the shop selection.
+if (index === null || index === 0) { setSelectedIdx(null); return;}
+const resultIdx = index - 1;
+setSelectedIdx(resultIdx);
+setTimeout(() => {
+cardRefs.current.get(resultIdx)?.scrollIntoView({ behavior: "smooth", block: "center"});
+}, 60);
+};
+
+const addWant = async (r: NearbyResult) => {
+const key = resultKey(r);
+setAddingKey(key);
+try {
+await onAddWant(r);
+setAddedKeys((prev) => new Set(prev).add(key));
+} catch (e) {
+setErrorMessage(e instanceof Error? e.message: "追加できませんでした。");
+}
+setAddingKey(null);
+};
+
+const busy = phase === "locating" || phase === "pending";
+const progressPct = Math.min(92, Math.round(elapsedSec * 1.5));
+const selectedResult = selectedIdx === null? null: results[selectedIdx] ?? null;
+
 return (
 <div className="space-y-3">
 <p className="text-sm leading-relaxed text-[var(--dim)]">
-現在地の近くにある店を地図データで探し、営業時間から「今やっているか」を判定します。評価や口コミ件数はデータに無いため表示されません。
+現在地の近くの店をAIが探し、営業時間から「今やっているか」を判定します。Googleの評価や口コミ件数もあわせて表示します。検索には少し時間がかかります（通常2〜3分ほど）。
 </p>
-<div className="flex flex-wrap gap-2">
-<label className="flex items-center gap-1.5 text-sm">
-ジャンル
-<select aria-label="ジャンル" value={category} onChange={(e) => setCategory(e.target.value as typeof category)} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5">
-<option value="all">すべて</option>
-<option value="restaurant">レストラン</option>
-<option value="ramen">ラーメン</option>
-<option value="cafe">カフェ・軽食</option>
-<option value="izakaya">居酒屋・バー</option>
-</select>
+<div className="space-y-2">
+<label className="block text-sm">
+キーワード（任意）
+<input type="text" aria-label="キーワード" value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="例：ラーメン、人気の蕎麦屋、静かなカフェ" className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2" />
 </label>
 <label className="flex items-center gap-1.5 text-sm">
 範囲
@@ -199,16 +617,101 @@ return (
 </select>
 </label>
 </div>
-<button type="button" disabled={locating || search.isPending} onClick={runSearch} className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--on-accent)] disabled:opacity-50">
+<button type="button" disabled={busy} onClick={runSearch} className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2.5 font-semibold text-[var(--on-accent)] disabled:opacity-50">
 <IconNav size={17} />
-{locating? "現在地を取得中…": search.isPending? "検索中…": "現在地で今やってる店を探す"}
+{phase === "locating"? "現在地を取得中…": phase === "pending"? "AIが探しています…": "現在地で今やってる店を探す"}
 </button>
-{geoError && <p role="alert" className="text-sm text-[var(--accent)]">{geoError}</p>}
-{fetchedAt && <p className="text-xs text-[var(--dim)]">{new Date(fetchedAt).toLocaleString("ja-JP")} 時点の情報です。</p>}
-{places!== null && places.length === 0 && <p className="text-sm text-[var(--dim)]">範囲内に店が見つかりませんでした。範囲を広げてお試しください。</p>}
+{errorMessage && <p role="alert" className="text-sm text-[var(--accent)]">{errorMessage}</p>}
+
+{phase === "pending" && (
+<div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4" role="status" aria-label="近くの店を検索中">
+<div className="flex items-center gap-3">
+<div aria-hidden="true" className="loading-spinner h-8 w-8 shrink-0 rounded-full border-[3px] border-[var(--border)] border-t-[var(--accent)]" />
+<div className="min-w-0">
+<p className="text-sm font-medium">{nearbyStageLabel(elapsedSec)}</p>
+{searchedKeyword && <p className="mt-0.5 text-sm">『{searchedKeyword}』で検索中</p>}
+<p className="mt-0.5 text-xs text-[var(--dim)]">{elapsedSec}秒経過 ・ 結果が出ると、この下に地図と一緒に表示されます</p>
+</div>
+</div>
+<div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[var(--surface-alt)]" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPct} aria-label="検索の進み具合">
+<div className="loading-bar-fill h-full rounded-full bg-[var(--accent)]" style={{ width: `${progressPct}%`}} />
+</div>
+</div>
+)}
+{phase === "timeout" && (
+<p className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-sm leading-relaxed text-[var(--dim)]" role="status">
+3分ほど待っても結果が返ってきませんでした。通信環境を確認して、もう一度お試しください。処理が終わっていれば、次にこの画面を開いたときに結果が表示されます。
+</p>
+)}
+{phase === "not_found" && (
+<div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4" role="status">
+<p className="text-sm font-medium">{searchedKeyword? `『${searchedKeyword}』は範囲内に見つかりませんでした`: "範囲内に店が見つかりませんでした"}</p>
+{resultNote
+? <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-[var(--dim)]">{resultNote}</p>
+: <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">範囲を広げるか、キーワードを変えてもう一度お試しください。</p>}
+</div>
+)}
+
+{phase === "done" && origin && (
+<div className="space-y-3">
+{searchedKeyword && <p className="text-base font-semibold">『{searchedKeyword}』の検索結果</p>}
+{fetchedAt && <p className="text-xs text-[var(--dim)]">{new Date(fetchedAt).toLocaleString("ja-JP")} 時点の情報です。近い順に {results.length} 件を表示しています。</p>}
+{results.length === 0? (
+<p className="text-sm text-[var(--dim)]">範囲内に店が見つかりませんでした。範囲を広げてお試しください。</p>
+): (
+<>
+{mapUnavailable? (
+<p className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-sm text-[var(--dim)]">
+この環境では地図を表示できませんでした。下の一覧から選んでください。
+</p>
+): (
+<MapViewer
+className="h-[46vh] w-full overflow-hidden rounded-[var(--radius)] border border-[var(--border)]"
+places={[{ label: "現在地", lat: origin.lat, lng: origin.lng}, ...results.map((r) => ({ label: r.name, lat: r.lat, lng: r.lng}))]}
+center={origin}
+zoom={nearbyZoomForRadius(searchedRadius)}
+selectedIndex={selectedIdx === null? null: selectedIdx + 1}
+onSelectPlace={selectFromMap}
+onUnavailable={() => setMapUnavailable(true)}
+marker={(place, index, selected) => {
+if (index === 0) {
+return `<div title="現在地" style="position:relative;width:22px;height:22px"><div style="width:100%;height:100%;border-radius:9999px;background:${NEARBY_PIN_CURRENT};border:3px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4);box-sizing:border-box"></div></div>`;
+}
+const r = results[index - 1];
+const color = r? nearbyPinColor(r): "#888";
+const size = selected? 34: 28;
+return `<div title="${escapeHtml(place.label)}" style="position:relative;width:${size}px;height:${size}px"><div style="width:100%;height:100%;border-radius:9999px;background:${color};color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.35);box-sizing:border-box">${index}</div></div>`;
+}}
+/>
+)}
+<div className="flex flex-wrap gap-3 text-xs text-[var(--dim)]">
+<span className="flex items-center gap-1"><span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: NEARBY_PIN_CURRENT}} />現在地</span>
+<span className="flex items-center gap-1"><span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: NEARBY_PIN_OPEN}} />営業中</span>
+<span className="flex items-center gap-1"><span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: NEARBY_PIN_CLOSED}} />営業時間外</span>
+<span className="flex items-center gap-1"><span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: NEARBY_PIN_UNKNOWN}} />営業状況は不明</span>
+</div>
+{selectedResult && (
+<p className="text-sm">
+選択中: <span className="font-medium">{selectedResult.name}</span>
+<button type="button" onClick={() => setSelectedIdx(null)} className="ml-2 text-[var(--accent)] underline">選択を解除</button>
+</p>
+)}
 <ul className="space-y-2">
-{(places?? []).map((place) => (
-<li key={place.osmRef} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 shadow-sm">
+{results.map((place, i) => {
+const key = resultKey(place);
+const selected = selectedIdx === i;
+const websiteHref = place.website && /^https?:\/\//i.test(place.website.trim())? place.website.trim(): null;
+const directionsQuery = place.address? `${place.name} ${place.address}`: `${place.lat},${place.lng}`;
+return (
+<li
+key={key}
+ref={(el) => { if (el) cardRefs.current.set(i, el); else cardRefs.current.delete(i);}}
+className={`rounded-[var(--radius)] border bg-[var(--surface)] p-3 shadow-sm ${selected? "border-[var(--accent)] ring-1 ring-[var(--accent)]": "border-[var(--border)]"}`}
+>
+<button type="button" onClick={() => setSelectedIdx(selected? null: i)} aria-label={`${place.name}を地図で選ぶ`} aria-pressed={selected} className="block w-full text-left">
+<div className="flex items-start gap-2">
+<span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white" style={{ backgroundColor: nearbyPinColor(place)}}>{i + 1}</span>
+<div className="min-w-0 flex-1">
 <div className="flex items-baseline justify-between gap-2">
 <span className="font-display text-base font-semibold">{place.name}</span>
 <span className="shrink-0 text-xs text-[var(--dim)]">{distanceLabel(place.distanceM)}</span>
@@ -217,21 +720,45 @@ return (
 {place.openState === "open" && <span className="rounded-full bg-[var(--accent-friend)] px-2 py-0.5 text-xs font-semibold text-white">営業中{place.closeTime? `（${place.closeTime}まで）`: ""}</span>}
 {place.openState === "closed" && <span className="rounded-full bg-[var(--dim)] px-2 py-0.5 text-xs font-semibold text-white">営業時間外</span>}
 {place.openState === "unknown" && <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-xs">営業状況は不明</span>}
-{(place.cuisine?? place.category) && <span className="text-xs text-[var(--dim)]">{place.cuisine?? place.category}</span>}
+{(place.cuisine ?? place.category) && <span className="text-xs text-[var(--dim)]">{place.cuisine ?? place.category}</span>}
 </div>
-{place.openingHours && <p className="mt-1 flex items-center gap-1 text-xs text-[var(--dim)]"><IconClock size={13} /> 営業時間: {place.openingHours}</p>}
+</div>
+</div>
+</button>
+{place.googleRating !== null && (
+<p className="mt-1.5">
+<span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-alt)] px-2.5 py-1 text-sm">
+<IconStar size={14} className="text-[var(--accent)]" />
+<span className="text-xs font-medium text-[var(--dim)]">Google評価</span>
+<span className="font-semibold">{formatScore(place.googleRating)}</span>
+{place.googleRatingCount !== null && <span className="text-xs text-[var(--dim)]">（{place.googleRatingCount.toLocaleString("ja-JP")}件）</span>}
+</span>
+</p>
+)}
+{place.openingHours && <p className="mt-1.5 flex items-start gap-1 text-xs text-[var(--dim)]"><IconClock size={13} className="mt-0.5 shrink-0" /><span className="whitespace-pre-wrap">営業時間: {place.openingHours}</span></p>}
 {place.address && <p className="mt-0.5 text-xs text-[var(--dim)]">{place.address}</p>}
+{(place.phone || websiteHref) && (
+<p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+{place.phone && <a href={`tel:${place.phone.replace(/[^0-9+]/g, "")}`} className="inline-flex items-center gap-1 underline"><IconPhone size={12} />{place.phone}</a>}
+{websiteHref && <a href={websiteHref} target="_blank" rel="noopener" className="inline-flex items-center gap-1 underline"><IconGlobe size={12} />公式サイト</a>}
+</p>
+)}
 <div className="mt-2 flex gap-2">
-<a href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${place.lat},${place.lng}`)}`} target="_blank" rel="noopener" className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm font-medium">ルート案内</a>
-{addedIds.has(place.osmRef)? (
+<a href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(directionsQuery)}`} target="_blank" rel="noopener" className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm font-medium">ルート案内</a>
+{addedKeys.has(key)? (
 <span className="rounded-lg bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--dim)]">行きたい店に追加済み</span>
 ): (
-<button type="button" disabled={addWant.isPending} onClick={() => addWant.mutate(place)} className="rounded-lg border border-[var(--accent-want)] px-3 py-1.5 text-sm font-medium text-[var(--accent-want)] disabled:opacity-50">行きたい店に追加</button>
+<button type="button" disabled={addingKey === key} onClick={() => void addWant(place)} className="rounded-lg border border-[var(--accent-want)] px-3 py-1.5 text-sm font-medium text-[var(--accent-want)] disabled:opacity-50">行きたい店に追加</button>
 )}
 </div>
 </li>
-))}
+);
+})}
 </ul>
+</>
+)}
+</div>
+)}
 </div>
 );
 }
@@ -416,7 +943,7 @@ return (
 <section className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
 <SectionTitle>新しいピックアップを作る</SectionTitle>
 <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-エリアと条件を伝えると、店の登録と同じAI検索で実在する店を候補に選びます。作成には少し時間がかかります。作ったリストは、共有先に選んだ相手にだけ共有されます（選ばなければ自分だけです）。選んだ期限が過ぎると自動で消えます。残したい店は「行きたいに保存」してください。
+エリアと条件を伝えると、店の登録と同じAI検索で実在する店を候補に選びます。作成には少し時間がかかります（通常2〜3分ほど）。作ったリストは、共有先に選んだ相手にだけ共有されます（選ばなければ自分だけです）。選んだ期限が過ぎると自動で消えます。残したい店は「行きたいに保存」してください。
 </p>
 <div className="mt-3 space-y-3">
 <div>
@@ -1026,7 +1553,7 @@ return (
 id="profile-name"
 value={displayName}
 onChange={(e) => setDisplayName(e.target.value)}
-placeholder="例: たろう"
+placeholder="例: かず"
 maxLength={60}
 className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
 />
