@@ -304,8 +304,11 @@ function Onboarding({ onDone }: { onDone: (identity: Identity, warning: string, 
       return;
     }
     if (reg.status === "exists") {
-      // Already registered (409): no new key is issued. Proceed with
-      // the normal profile load exactly as before.
+      // Already registered (409): no new key is issued. Hand over to
+      // the app, where the startup registration gate (v1.2.22)
+      // verifies the profile can actually be read from the server
+      // before the main screen opens — if it cannot, the gate shows
+      // its reissue screen instead of letting the app open.
       saveIdentity(identity);
       onDone(identity, "", null);
       return;
@@ -543,6 +546,41 @@ export function App() {
   const [keyChecking, setKeyChecking] = useState(false);
   const [keyMessage, setKeyMessage] = useState("");
   const keyProbeDoneRef = useRef<string | null>(null);
+  // Registration gate (v1.2.22): having a name + ID saved in this
+  // space (host_profile / local identity) is NOT proof that the
+  // server-side registration (profile creation + dedicated-key
+  // issue) ever completed — a space whose registration step was
+  // skipped used to open the main screen anyway and then fail every
+  // operation with an auth error. The gate verifies at startup that
+  // the user's own profile can actually be read from the server,
+  // and the main (tab) UI is not rendered until it passes:
+  // - "checking": verification (or the automatic re-registration
+  //   below) is still running; a loading screen is shown.
+  // - "ok": the profile was read from the server; the app opens.
+  // - "key": re-registration succeeded and issued a dedicated key;
+  //   the key screen flow (pending key) governs from here.
+  // - "reissue": the server says the profile already exists but its
+  //   dedicated key is not on this device and reads fail — only the
+  //   distributor can reissue a key, so a dedicated screen says so.
+  // - "failed": registration could not be completed at all (e.g.
+  //   the registration-only key itself is invalid).
+  // - "error": verification itself could not run (network etc.).
+  // A launch served from the on-device shops cache still paints
+  // instantly (existing users see no extra screen), but the same
+  // verification runs in the background: only a definitive
+  // unregistered / unauthorized result switches the view to one of
+  // the gate screens, while a profile that reads normally — the
+  // existing-user case — changes nothing at all.
+  const [regGate, setRegGate] = useState<"checking" | "ok" | "key" | "reissue" | "failed" | "error">(() => {
+    // A device already holding this identity's shops cache takes
+    // the existing-user path from the first paint; the gate check
+    // then runs in the background (see the gate effect).
+    const id = loadIdentity();
+    return id && loadShopsCache(id.userId) ? "ok" : "checking";
+  });
+  const [regGateError, setRegGateError] = useState("");
+  const [regGateBusy, setRegGateBusy] = useState(false);
+  const regGateDoneForRef = useRef<string | null>(null);
   // Stale-while-revalidate: when this device holds a shops cache for
   // the locally known identity, the first paint uses it (and counts
   // as loaded, so no full-screen loading screen); loadAll then
@@ -909,11 +947,121 @@ export function App() {
         clearPendingDedicatedKey();
         setPendingKey(null);
         setKeyMessage("");
+        // Reads work, so the registration gate (v1.2.22) passes too.
+        setRegGate("ok");
       }
     }
     setLoaded(true);
     setLoadError(errors[0] ?? "");
   }, []);
+
+  // Registration gate check (v1.2.22): confirm this user's profile
+  // exists on the record server and can be read with the space's
+  // current key. When the read fails with an auth error — the sign
+  // that the space still holds only the registration-only key and
+  // the server-side registration never completed — the registration
+  // procedure is re-run automatically with the name + ID saved in
+  // this space: success issues a dedicated key and hands over to
+  // the key screen; "exists" (409) means the profile is registered
+  // but its key never reached this device, which only the
+  // distributor can fix by reissuing; any other failure means
+  // registration cannot complete here. A profile document that is
+  // simply missing (readable key, no document) goes through the
+  // same registration procedure.
+  // background: the launch was served from the shops cache, so the
+  // main UI is already on screen. The check still runs, but only a
+  // definitive result (auth failure followed by a registration
+  // outcome) may switch the view to a gate screen — an inconclusive
+  // failure (network etc.) leaves the cached view untouched, and a
+  // pending dedicated key keeps its existing in-app overlay flow.
+  const runRegistrationGate = useCallback(async (me: Identity, opts?: { background?: boolean }) => {
+    const background = opts?.background === true;
+    setRegGateBusy(true);
+    try {
+      const pending = loadPendingDedicatedKey();
+      if (pending) {
+        if (pending.userId === me.userId) {
+          // A dedicated key is already waiting for its swap: the
+          // key screen flow governs; the gate stays on "key" until
+          // a probe or a successful load proves the swap. In
+          // background mode the in-app key overlay already covers
+          // this, so the view is left as it is.
+          if (!background) setRegGate("key");
+          return;
+        }
+        clearPendingDedicatedKey();
+        setPendingKey(null);
+      }
+      let profileDoc: Record<string, Plain> | null = null;
+      let authFailed = false;
+      try {
+        profileDoc = await fsGetDoc(`profiles/${me.userId}`);
+      } catch (e) {
+        if (isAuthError(e)) {
+          authFailed = true;
+        } else {
+          if (background) return;
+          setRegGateError("登録の確認ができませんでした。通信環境を確認して、もう一度お試しください。");
+          setRegGate("error");
+          return;
+        }
+      }
+      if (!authFailed && profileDoc) {
+        setRegGate("ok");
+        return;
+      }
+      // Not confirmed registered: (re)run the registration procedure
+      // with the name and ID saved in this space.
+      let reg: { apiKey: string | null; status: "created" | "exists" | "error"; error: string | null };
+      try {
+        reg = await api.registerProfile({ userId: me.userId, displayName: me.displayName });
+      } catch {
+        if (background) return;
+        setRegGateError("登録に失敗しました。通信環境を確認して、もう一度お試しください。");
+        setRegGate("failed");
+        return;
+      }
+      if (reg.status === "created" && reg.apiKey) {
+        savePendingDedicatedKey({ userId: me.userId, apiKey: reg.apiKey });
+        setPendingKey({ userId: me.userId, apiKey: reg.apiKey });
+        setKeyMessage("");
+        setKeyScreenDismissed(false);
+        setRegGate("key");
+        return;
+      }
+      if (reg.status === "exists") {
+        setRegGate("reissue");
+        return;
+      }
+      setRegGateError(reg.error ?? "登録に失敗しました。時間をおいてもう一度お試しください。");
+      setRegGate("failed");
+    } finally {
+      setRegGateBusy(false);
+    }
+  }, []);
+
+  // Run the gate once per identity, after boot has resolved the
+  // identity from the space. Cache-backed launches paint instantly
+  // as before and run the same check in the background (see
+  // runRegistrationGate's background mode).
+  useEffect(() => {
+    if (booting || !identity) return;
+    if (regGateDoneForRef.current === identity.userId) return;
+    regGateDoneForRef.current = identity.userId;
+    if (loadShopsCache(identity.userId)) {
+      setRegGate("ok");
+      void runRegistrationGate(identity, { background: true });
+      return;
+    }
+    void runRegistrationGate(identity);
+  }, [booting, identity, runRegistrationGate]);
+
+  // Safety net for the "key" gate state: once no pending key
+  // remains (a probe or a background load proved the swap), the
+  // gate passes.
+  useEffect(() => {
+    if (regGate === "key" && !pendingKey) setRegGate("ok");
+  }, [regGate, pendingKey]);
 
   // Boot: the owner identity lives in the space itself (host_profile on
   // the space's server DB), not only on this device. If the space already
@@ -1531,6 +1679,9 @@ export function App() {
       setPendingKey(null);
       setKeyMessage("");
       pendingJustIssuedRef.current = false;
+      // The profile read just succeeded, so the registration gate
+      // (v1.2.22) passes as well.
+      setRegGate("ok");
       void loadAll(identity, followsRef.current);
     } catch (e) {
       if (manual || isAuthError(e)) {
@@ -1589,6 +1740,76 @@ export function App() {
           setIdentity(id);
           if (warning) setNotice(warning);
         }} />
+      </div>
+    );
+  }
+
+  // Registration gate (v1.2.22): until the server-side registration
+  // is confirmed, the main (tab) UI is never rendered — one of these
+  // dedicated screens shows instead. This is what stops the
+  // "main screen opens but every operation is unauthorized" state.
+  if (regGate !== "ok") {
+    const retryGate = () => { void runRegistrationGate(identity); };
+    return (
+      <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+        <SafeAreaTopScrim backgroundColor="var(--bg)" />
+        {regGate === "checking" && <LoadingScreen stage={0} />}
+        {regGate === "key" && (
+          <div className="mx-auto w-full max-w-md px-4 pb-16 pt-10">
+            <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+              <h1 className="font-display text-xl font-semibold">キーの差し替えが完了していません</h1>
+              <p className="mt-3 text-sm leading-relaxed">
+                登録は完了し、あなた専用のキーが発行されています。キーを Muse に渡して差し替えが終わるまでは、アプリを開けません。
+              </p>
+              <button type="button" onClick={() => setKeyScreenDismissed(false)} className="mt-5 w-full rounded-lg bg-[var(--accent)] px-4 py-3 font-semibold text-[var(--on-accent)]">
+                専用キーを表示
+              </button>
+              <button type="button" disabled={keyChecking} onClick={() => void probeKeySwap(true)} className="mt-3 w-full rounded-lg border border-[var(--border)] px-4 py-3 font-medium disabled:opacity-50">
+                {keyChecking ? "確認中…" : "差し替えを確認する"}
+              </button>
+              {keyMessage && <p role="status" className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{keyMessage}</p>}
+            </div>
+          </div>
+        )}
+        {regGate === "reissue" && (
+          <div className="mx-auto w-full max-w-md px-4 pb-16 pt-10">
+            <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+              <h1 className="font-display text-xl font-semibold">登録は済んでいますが、キーの差し替えが完了していません</h1>
+              <p className="mt-3 text-sm leading-relaxed">
+                あなたの登録はサーバー側で確認できましたが、この端末には専用キーが無く、キーの差し替えも完了していません。この状態ではアプリを開けません。配布元に再発行を依頼してください。
+              </p>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                再発行されたキーへの差し替えが終わったら、下のボタンで確認してください。
+              </p>
+              <button type="button" disabled={regGateBusy} onClick={retryGate} className="mt-5 w-full rounded-lg bg-[var(--accent)] px-4 py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50">
+                {regGateBusy ? "確認中…" : "もう一度確認する"}
+              </button>
+            </div>
+          </div>
+        )}
+        {(regGate === "failed" || regGate === "error") && (
+          <div className="mx-auto w-full max-w-md px-4 pb-16 pt-10">
+            <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+              <h1 className="font-display text-xl font-semibold">{regGate === "error" ? "登録の確認ができませんでした" : "登録が完了していません"}</h1>
+              <p className="mt-3 text-sm leading-relaxed">
+                サーバー側の登録が確認できないため、アプリを開けません。登録が完了していない状態でメイン画面を開くと、すべての操作が権限エラーになってしまいます。
+              </p>
+              {regGateError && <p role="alert" className="mt-2 text-sm text-[var(--accent)]">{regGateError}</p>}
+              <button type="button" disabled={regGateBusy} onClick={retryGate} className="mt-5 w-full rounded-lg bg-[var(--accent)] px-4 py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50">
+                {regGateBusy ? "処理中…" : regGate === "error" ? "もう一度確認する" : "登録をやり直す"}
+              </button>
+            </div>
+          </div>
+        )}
+        {pendingKey && pendingKey.userId === identity.userId && !keyScreenDismissed && (
+          <DedicatedKeyScreen
+            pending={pendingKey}
+            onConfirm={() => void probeKeySwap(true)}
+            onClose={() => setKeyScreenDismissed(true)}
+            checking={keyChecking}
+            message={keyMessage}
+          />
+        )}
       </div>
     );
   }
