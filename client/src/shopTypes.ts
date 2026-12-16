@@ -110,3 +110,51 @@ export interface AiShopRequest {
   resultNote: string | null;
   createdAt: string;
 }
+
+// One shop in a finished nearby search (v1.2.18). The chat-side AI
+// processor writes these into the same ai_requests document that
+// carried the request (kind:"nearby"), as a `results` array, after
+// finding real shops around the requested point via Google Places
+// and web search. openState is judged at processing time; closeTime
+// is the closing time as written (e.g. "23:00") when the shop is
+// open, otherwise null. Fields the processor could not confirm are
+// null — the UI hides them instead of guessing.
+export interface NearbyResult {
+  name: string;
+  address: string | null;
+  lat: number;
+  lng: number;
+  distanceM: number;
+  category: string | null;
+  cuisine: string | null;
+  googleRating: number | null;
+  googleRatingCount: number | null;
+  openingHours: string | null;
+  openState: "open" | "closed" | "unknown";
+  closeTime: string | null;
+  phone: string | null;
+  website: string | null;
+}
+
+// A nearby-search request, stored in ai_requests with kind:"nearby"
+// (v1.2.18). The space only writes the request (state "pending");
+// the user's Muse searches real shops around (lat, lng) and
+// writes the outcome back into the same document: state "done" with
+// a results array, or "not_found" with resultNote. Unlike shop
+// registration requests, a finished nearby request is kept — its
+// document is the result itself. Since v1.2.21 the request carries
+// a free-text keyword instead of the old fixed genre (category):
+// documents written before that have no keyword field (null here).
+export interface NearbyRequest {
+  id: string;
+  userId: string;
+  displayName: string;
+  lat: number;
+  lng: number;
+  radiusM: number;
+  keyword: string | null;
+  state: string;
+  resultNote: string | null;
+  results: NearbyResult[] | null;
+  createdAt: string;
+}
