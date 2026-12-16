@@ -1490,6 +1490,39 @@ export const Actions = {
     },
   }),
 
+  // ----- followers (v1.2.24) -----
+  // GET /v1/followers?userId=<id> returns the users who follow that
+  // user (their current profile display names), which powers the
+  // follow-back list in the follow panel. Failures come back as an
+  // error string so the client can quietly hide just that section.
+  fetchFollowers: defineAction({
+    description: "指定したユーザーをフォローしている人の一覧（userId と現在の表示名）をデータAPIから取得します。フォローバック用の一覧に使います。",
+    request: z.object({ userId: z.string().trim().min(1).max(200) }),
+    response: z.object({
+      followers: z.array(z.object({ userId: z.string(), displayName: z.string() })),
+      error: z.string().nullable(),
+    }),
+    handler: async (_ctx, args): Promise<{ followers: { userId: string; displayName: string }[]; error: string | null }> => {
+      if (!/^[A-Za-z0-9_-]+$/.test(args.userId)) {
+        return { followers: [], error: "ユーザーIDの形式が正しくありません。" };
+      }
+      const res = await fsServerFetch(`followers?userId=${encodeURIComponent(args.userId)}`);
+      if (!res.ok) return { followers: [], error: await fsServerErrorMessage(res, "フォロワーの取得") };
+      const body = (await res.json()) as { followers?: unknown };
+      const followers: { userId: string; displayName: string }[] = [];
+      if (Array.isArray(body.followers)) {
+        for (const item of body.followers) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const rec = item as { userId?: unknown; displayName?: unknown };
+          if (typeof rec.userId === "string" && rec.userId && typeof rec.displayName === "string" && rec.displayName) {
+            followers.push({ userId: rec.userId, displayName: rec.displayName });
+          }
+        }
+      }
+      return { followers, error: null };
+    },
+  }),
+
   // ----- first-time registration with a dedicated API key (v1.2.16) -----
   // A brand-new user's profile is created through POST /v1/register
   // (authenticated with the space's current RECORD_API_KEY, which in a

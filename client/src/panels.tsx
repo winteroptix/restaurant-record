@@ -8,7 +8,7 @@ import jsQR from "jsqr";
 import { directionsUrl, formatScore, FRIEND_PIN_COLOR, GroupedShopCard, groupPinColor, SectionTitle } from "./components";
 import type { NearbyRequest, NearbyResult, PickRequest } from "./shopTypes";
 import { registrantNames, type ShopGroup } from "./shopGroups";
-import { decodeFollowCode, encodeFollowCode, fsGetDoc, fsList, type Follow, type Identity, type Plain } from "./firebase";
+import { decodeFollowCode, encodeFollowCode, fetchFollowers, fsGetDoc, fsList, type Follow, type FollowerInfo, type Identity, type Plain } from "./firebase";
 import { IconCamera, IconClock, IconCopy, IconExternal, IconGlobe, IconNav, IconPhone, IconQr, IconSparkle, IconStar, IconTrash, IconUpload, IconUser, IconUsers } from "./icons";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -1272,8 +1272,34 @@ const [message, setMessage] = useState("");
 const [copyMessage, setCopyMessage] = useState("");
 const [copied, setCopied] = useState(false);
 const [qrUrl, setQrUrl] = useState<string | null>(null);
+// Followers (people following me), for follow-back. null while the
+// fetch has not succeeded — the section stays hidden until then, and
+// a failed fetch leaves it hidden without affecting anything else.
+const [followers, setFollowers] = useState<FollowerInfo[] | null>(null);
+const [followBackBusy, setFollowBackBusy] = useState<string | null>(null);
+const [followBackMessage, setFollowBackMessage] = useState("");
 const codeRef = useRef<HTMLParagraphElement>(null);
 const myCode = encodeFollowCode(identity.displayName, identity.userId);
+
+useEffect(() => {
+let cancelled = false;
+fetchFollowers(identity.userId)
+.then((list) => { if (!cancelled) setFollowers(list); })
+.catch(() => { /* fetchFollowers resolves null on failure; stay hidden */ });
+return () => { cancelled = true; };
+}, [identity.userId]);
+
+const followBack = async (f: FollowerInfo) => {
+setFollowBackBusy(f.userId);
+try {
+const name = await onRegister(encodeFollowCode(f.displayName, f.userId));
+setFollowBackMessage(`「${name}」さんをフォローしました。その人の店が一覧に混ざって表示されます。`);
+} catch (e) {
+setFollowBackMessage(e instanceof Error? e.message: "フォローできませんでした。");
+} finally {
+setFollowBackBusy(null);
+}
+};
 
 useEffect(() => {
 let cancelled = false;
@@ -1403,6 +1429,34 @@ className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p
 フォロー相手が登録した店は、少し待つと（自動更新で）この画面にも出ます。
 </p>
 </section>
+
+{followers !== null && (
+<section>
+<SectionTitle>フォロワー</SectionTitle>
+{followers.length === 0? (
+<p className="mt-2 flex items-center gap-2 text-sm text-[var(--dim)]"><IconUsers size={16} /> まだフォロワーはいません。</p>
+): (
+<ul className="mt-2 space-y-2">
+{followers.map((f) => {
+const following = follows.some((x) => x.userId === f.userId);
+return (
+<li key={f.userId} className="flex items-center justify-between gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
+<p className="min-w-0 font-medium">{f.displayName}さん</p>
+{following? (
+<span className="shrink-0 rounded-lg bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--dim)]">フォロー中</span>
+): (
+<button type="button" disabled={followBackBusy === f.userId} onClick={() => void followBack(f)} className="shrink-0 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50">
+フォローする
+</button>
+)}
+</li>
+);
+})}
+</ul>
+)}
+{followBackMessage && <p role="status" className="mt-2 text-sm text-[var(--dim)]">{followBackMessage}</p>}
+</section>
+)}
 </div>
 );
 }

@@ -339,6 +339,21 @@ export function clearShopsCache(): void {
   try { localStorage.removeItem(SHOPS_CACHE_KEY); } catch { /* ignore */ }
 }
 
+export interface FollowerInfo { userId: string; displayName: string }
+
+/** The users who follow `userId` (for the follow-back list), via the
+ * server proxy. Returns null when the fetch failed — the caller
+ * hides the followers section entirely in that case, so a failure
+ * never affects the rest of the app; an empty array means the fetch
+ * succeeded and there are simply no followers yet. */
+export async function fetchFollowers(userId: string): Promise<FollowerInfo[] | null> {
+  try {
+    const result = await api.fetchFollowers({ userId });
+    if (result.error) return null;
+    return result.followers;
+  } catch { return null; }
+}
+
 /** Current update stamps for the given scopes, or null when the
  * stamps could not be read (the caller then falls back to a full
  * load). Goes through the server proxy like every other data call. */

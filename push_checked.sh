@@ -1,7 +1,8 @@
 #!/bin/bash
 # Checked push for the PUBLIC restaurant-record repo.
 # 1) Scans every commit ahead of origin/main for the actual secret values
-#    (current + previous shared API key, photo secret). Never prints them.
+#    (current + previous shared API key, photo secret, admin key,
+#    registration key, per-user keys). Never prints them.
 # 2) Asserts server/src/actions.ts in HEAD carries the __SHARED_API_KEY__
 #    placeholder.
 # 3) Only then pushes. Any hit aborts before anything leaves the machine.
@@ -12,7 +13,7 @@ export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/id_ed25519 -o IdentitiesOnly=yes -o Us
 git fetch -q origin main || { echo "fetch failed; aborting"; exit 1; }
 RANGE="origin/main..HEAD"
 fail=0
-for f in shared_key.txt shared_key_prev.txt photo_secret.txt; do
+for f in shared_key.txt shared_key_prev.txt photo_secret.txt admin_key.txt reg_key.txt; do
   [ -f "$SECRETS_DIR/$f" ] || continue
   val=$(cat "$SECRETS_DIR/$f")
   [ -n "$val" ] || continue
