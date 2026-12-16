@@ -111,6 +111,7 @@ export function ShopCard({ shop, selected, onSelect }: { shop: FShop; selected?:
               <Stars level={effectiveLevel(shop) as number} />
             </div>
           )}
+          {shop.ownerName && <p className="mt-0.5 text-xs text-[var(--dim)]">投稿者：{shop.ownerName}さん</p>}
           {shop.memo && <p className="mt-1 line-clamp-2 text-sm leading-relaxed text-[var(--text)]">{shop.memo}</p>}
           {shop.address && (
             <p className="mt-1 flex items-start gap-1 text-xs text-[var(--dim)]">
@@ -1008,6 +1009,7 @@ export function ShopDetail({ shop, isOwn, persist, onClose, embedded }: { shop: 
         </span>
         <span className="text-[var(--dim)]">{new Date(shop.createdAt).toLocaleDateString("ja-JP")}に登録</span>
       </p>
+      {!embedded && shop.ownerName && <p className="mt-1 text-xs text-[var(--dim)]">投稿者：{shop.ownerName}さん</p>}
       {shop.photoUrl && <img src={shop.photoUrl} alt={`${shop.name}の写真`} className="mt-3 max-h-64 w-full rounded-lg object-cover" />}
       {shop.memo ? (
         <p className="mt-3 whitespace-pre-wrap text-base leading-relaxed">{shop.memo}</p>
