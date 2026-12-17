@@ -1232,9 +1232,12 @@ export const Actions = {
   }),
 
   aiSearchOver: defineAction({
-    description: "クライアントが渡した店リスト（自分の店＋フォロー相手の店）の中から、自然文の希望に合う店をAIが理由付きで返します。",
+    description: "クライアントが渡した店リスト（自分の店＋フォロー相手の店）の中から、自然文の希望に合う店をAIが理由付きで返します。店リストに件数上限は設けず、AIに渡す対象が1000件を超える場合は登録の新しい順に1000件までへ切り詰めて検索し、その旨を note に添えます（件数オーバーでエラーにはしません）。",
     request: z.object({
       query: z.string().trim().min(1).max(300),
+      // No .max() on the array: an over-limit list must never fail
+      // validation. The handler truncates to AI_SEARCH_LIMIT newest
+      // shops instead.
       shops: z.array(z.object({
         id: z.string().max(200),
         name: z.string().max(200),
@@ -1244,7 +1247,8 @@ export const Actions = {
         aiLevel: z.number().nullable(),
         category: z.string().max(100).nullable(),
         address: z.string().max(500).nullable(),
-      })).max(200),
+        createdAt: z.string().max(64),
+      })),
     }),
     response: z.object({
       results: z.array(z.object({ shopId: z.string(), comment: z.string() })),
@@ -1252,7 +1256,11 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       if (args.shops.length === 0) return { results: [], note: "まだ店が登録されていません。" };
-      const list = args.shops.map((r) => [
+      const AI_SEARCH_LIMIT = 1000;
+      const sorted = [...args.shops].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const truncated = sorted.length > AI_SEARCH_LIMIT;
+      const shops = truncated ? sorted.slice(0, AI_SEARCH_LIMIT) : sorted;
+      const list = shops.map((r) => [
         `ID:${r.id}`,
         `店名:${r.name}`,
         `状態:${r.status === "visited" ? "行った" : "行きたい"}`,
@@ -1266,8 +1274,11 @@ export const Actions = {
         `ユーザーの希望に合う店を、渡された店の一覧から選んでください。合う店がない場合は無理に選ばず、その旨を note に書いてください。各店には希望に合う理由を一言添えてください。IDは一覧のIDをそのまま返してください。\n\nユーザーの希望:\n${args.query}\n\n店の一覧:\n${list}`,
         { schema: z.object({ results: z.array(z.object({ shopId: z.string(), comment: z.string() })), note: z.string() }) },
       );
-      const valid = new Set(args.shops.map((s) => s.id));
-      return { results: result.results.filter((r) => valid.has(r.shopId)), note: result.note };
+      const valid = new Set(shops.map((s) => s.id));
+      const note = truncated
+        ? `${result.note}（登録店が${args.shops.length}件あるため、新しい順に${AI_SEARCH_LIMIT}件までを対象に検索しました）`
+        : result.note;
+      return { results: result.results.filter((r) => valid.has(r.shopId)), note };
     },
   }),
 

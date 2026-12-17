@@ -1540,6 +1540,7 @@ export function App() {
       shops: allShops.map((s) => ({
         id: shopKey(s), name: s.name, memo: s.memo, status: s.status,
         ownerName: s.ownerName, aiLevel: s.userLevel ?? s.aiLevel, category: s.category, address: s.address,
+        createdAt: s.createdAt,
       })),
     }),
     onSuccess: (result) => {
