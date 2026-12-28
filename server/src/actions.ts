@@ -687,15 +687,25 @@ function assertFsPath(path: string): string {
 }
 
 async function fsServerFetch(path: string, init?: RequestInit): Promise<Response> {
-  try {
-    return await fetch(`${RECORD_API_BASE}/${path}`, {
-      ...init,
-      headers: { "Content-Type": "application/json", "X-Api-Key": RECORD_API_KEY, ...(init?.headers ?? {}) },
-      signal: AbortSignal.timeout(20000),
-    });
-  } catch {
-    throw new Error("サーバーからデータに接続できませんでした。時間をおいてもう一度お試しください。");
+  // Network-level failures (e.g. ECONNRESET when a reused keep-alive
+  // connection turns out to be dead, which hits POSTs right after a GET)
+  // are retried up to 3 attempts total with ~300ms between attempts.
+  // HTTP error statuses are responses, not failures: return them as-is.
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fetch(`${RECORD_API_BASE}/${path}`, {
+        ...init,
+        headers: { "Content-Type": "application/json", "X-Api-Key": RECORD_API_KEY, ...(init?.headers ?? {}) },
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch {
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
   }
+  throw new Error("サーバーからデータに接続できませんでした。時間をおいてもう一度お試しください。");
 }
 
 async function fsServerErrorMessage(res: Response, what: string): Promise<string> {
@@ -1498,6 +1508,52 @@ export const Actions = {
         if (typeof v === "string") stamps[k] = v;
       }
       return { stamps, error: null };
+    },
+  }),
+
+  // ----- diagnostics (v1.2.27, internal only) -----
+  // Write-failure triage probe: performs one raw GET and one raw POST
+  // against the record API with this space's key and reports each
+  // attempt's outcome as a plain string (status on success, the
+  // exception's name/message/cause on failure). Never throws, so the
+  // caller always gets both results back. Not used by the client UI.
+  diagApiProbe: defineAction({
+    description: "書き込み不具合の切り分け用に、データAPIへのGETとPOSTを1回ずつ試し、それぞれの結果を文字列で返します（内部診断用）。",
+    request: z.object({}),
+    response: z.object({ get: z.string(), post: z.string() }),
+    handler: async (): Promise<{ get: string; post: string }> => {
+      const describeError = (e: unknown): string => {
+        if (e instanceof Error) {
+          const cause = (e as { cause?: unknown }).cause;
+          const causeText =
+            cause instanceof Error ? ` cause=${cause.message}` : cause != null ? ` cause=${String(cause)}` : "";
+          return `${e.name}: ${e.message}${causeText}`;
+        }
+        return String(e);
+      };
+      let get = "";
+      try {
+        const res = await fetch(`${RECORD_API_BASE}/doc/profiles/diag-probe-doc`, {
+          headers: { "X-Api-Key": RECORD_API_KEY },
+          signal: AbortSignal.timeout(20000),
+        });
+        get = `ok status=${res.status}`;
+      } catch (e) {
+        get = describeError(e);
+      }
+      let post = "";
+      try {
+        const res = await fetch(`${RECORD_API_BASE}/set/profiles/diag-probe-doc`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Api-Key": RECORD_API_KEY },
+          body: JSON.stringify({ data: { displayName: "diag" } }),
+          signal: AbortSignal.timeout(20000),
+        });
+        post = `ok status=${res.status}`;
+      } catch (e) {
+        post = describeError(e);
+      }
+      return { get, post };
     },
   }),
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { MapViewer } from "@hatch/space-sdk/map";
+import { JaMapViewer } from "./JaMapViewer";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import QRCode from "qrcode";
@@ -44,7 +44,7 @@ return (
 この環境では地図を表示できませんでした。下の一覧から選んでください。
 </p>
 ): (
-<MapViewer
+<JaMapViewer
 className="h-[52vh] w-full overflow-hidden rounded-[var(--radius)] border border-[var(--border)]"
 places={mapped.map((g) => ({ label: g.representative.name, lat: g.pinShop?.lat as number, lng: g.pinShop?.lng as number}))}
 selectedIndex={selectedIndex === -1? null: selectedIndex}
@@ -665,7 +665,7 @@ return (
 この環境では地図を表示できませんでした。下の一覧から選んでください。
 </p>
 ): (
-<MapViewer
+<JaMapViewer
 className="h-[46vh] w-full overflow-hidden rounded-[var(--radius)] border border-[var(--border)]"
 places={[{ label: "現在地", lat: origin.lat, lng: origin.lng}, ...results.map((r) => ({ label: r.name, lat: r.lat, lng: r.lng}))]}
 center={origin}
